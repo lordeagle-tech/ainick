@@ -100,7 +100,6 @@ const mediaDownloader = require('../features').mediaDownloader;
 const cryptoZip = optionalFeatures.cryptoZip;
 const siteRunner = require('../features').siteRunner;
 const genQuota = require('../features').genQuota;
-const dailyReport = require('../features').dailyReport;
 const funFeed = require('../features').funFeed;
 const zipMemory = require('../features').zipMemory;
 const ownerCleanup = require('../features').ownerCleanup;
@@ -899,6 +898,20 @@ const GENERAL_TOOLS = [
       name: 'repo_memory',
       description: 'List GitHub repos this user previously worked on in their private workspace.',
       parameters: { type: 'object', properties: {} },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'git_clone_public',
+      description: 'Clone a PUBLIC GitHub repository into the user workspace (no GitHub token required). Use this when the user asks to clone/download a public repo or wants a file from it. After cloning, use send_file/send_document or file tools to send requested files.',
+      parameters: {
+        type: 'object',
+        properties: {
+          repo: { type: 'string', description: 'Public GitHub repo as owner/repo or https://github.com/owner/repo URL.' },
+        },
+        required: ['repo'],
+      },
     },
   },
 
@@ -3408,7 +3421,15 @@ function getToolsFor(isGroup) {
   const base = isGroup
     ? [...GENERAL_TOOLS, ...GROUP_TOOLS, ...custom, ...mcpTools]
     : [...GENERAL_TOOLS, ...custom, ...mcpTools];
-  return base.filter(allowed);
+  // Duplicate names waste tool budget and can confuse the model. Later schemas
+  // (custom tools / MCP) intentionally override earlier built-ins with the same name.
+  const byName = new Map();
+  for (const tool of base.filter(allowed)) {
+    const name = tool?.function?.name;
+    if (name) byName.set(name, tool);
+    else byName.set(`__anonymous_${byName.size}`, tool);
+  }
+  return [...byName.values()];
 }
 
 // Implementations. `ctx` = { sock, chatId, senderJid, isGroup, groupMeta, sendFile }
@@ -4200,6 +4221,100 @@ async function toolRepoMemory(args, ctx) {
   };
 }
 
+const _publicCloneActive = new Set();
+const _publicCloneLastAt = new Map();
+async function toolGitClonePublic(args, ctx) {
+  const fs = require('fs');
+  const path = require('path');
+  const gitOps = require('../features').gitOps;
+  const userWorkspace = require('../features').userWorkspace;
+  const raw = String(args.repo || '').trim().replace(/\s+/g, '');
+  const bad = 'Provide a public GitHub repo as owner/repo or https://github.com/owner/repo.';
+  if (!raw) return { ok: false, error: bad };
+
+  let owner; let repo;
+  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(raw)) {
+    [owner, repo] = raw.split('/');
+  } else {
+    let url;
+    try { url = new URL(raw); } catch { return { ok: false, error: bad }; }
+    if (!/^https?:$/i.test(url.protocol) || !/^(?:www\.)?github\.com$/i.test(url.hostname)) {
+      return { ok: false, error: 'Only public github.com HTTPS repositories are supported.' };
+    }
+    if (url.username || url.password) return { ok: false, error: 'Do not include credentials in public repo URLs.' };
+    const parts = url.pathname.split('/').filter(Boolean);
+    if (parts.length < 2) return { ok: false, error: bad };
+    [owner, repo] = parts;
+  }
+  repo = repo.replace(/\.git$/i, '');
+  if (!/^[A-Za-z0-9_.-]{1,100}$/.test(owner) || !/^[A-Za-z0-9_.-]{1,100}$/.test(repo) || owner === '.' || owner === '..' || repo === '.' || repo === '..') {
+    return { ok: false, error: bad };
+  }
+
+  const sender = String(ctx.senderJid || ctx.chatId || 'anon');
+  const now = Date.now();
+  if (_publicCloneActive.has(sender)) return { ok: false, error: 'A clone is already running for you. Wait for it to finish.' };
+  if (now - (_publicCloneLastAt.get(sender) || 0) < 20000) return { ok: false, error: 'Please wait a moment before cloning another repo.' };
+  _publicCloneActive.add(sender);
+  _publicCloneLastAt.set(sender, now);
+  if (_publicCloneLastAt.size > 500) _publicCloneLastAt.clear();
+
+  const repoUrl = `https://github.com/${owner}/${repo}`;
+  const root = userWorkspace.reposDir(sender);
+  const dest = path.join(root, `${owner}__${repo}-${now}`);
+  const maxBytes = 150 * 1024 * 1024;
+  const keyFiles = new Set(['readme','readme.md','readme.txt','package.json','pyproject.toml','requirements.txt','setup.py','go.mod','cargo.toml','makefile','dockerfile','docker-compose.yml','composer.json','pom.xml','build.gradle','index.js','main.py','app.py']);
+  try {
+    const result = await gitOps.gitClone(repoUrl, dest, { depth: 1, timeoutMs: 180000 });
+    if (!result.ok) {
+      fs.rmSync(dest, { recursive: true, force: true });
+      return { ok: false, error: `Could not clone ${owner}/${repo}: ${String(result.error || 'clone failed').slice(0, 300)}` };
+    }
+    let files = 0; let bytes = 0; const found = [];
+    const stack = [{ rel: '', depth: 0 }];
+    while (stack.length && files < 20000) {
+      const { rel, depth } = stack.pop();
+      let entries;
+      try { entries = fs.readdirSync(path.join(dest, rel), { withFileTypes: true }); } catch { continue; }
+      for (const entry of entries) {
+        if (['.git', 'node_modules', 'vendor'].includes(entry.name)) continue;
+        const childRel = rel ? path.join(rel, entry.name) : entry.name;
+        if (entry.isDirectory()) stack.push({ rel: childRel, depth: depth + 1 });
+        else if (entry.isFile()) {
+          files++;
+          try { bytes += fs.statSync(path.join(dest, childRel)).size; } catch {}
+          if (depth <= 2 && keyFiles.has(entry.name.toLowerCase()) && found.length < 12) found.push(childRel.replace(/\\/g, '/'));
+        }
+      }
+    }
+    if (bytes > maxBytes) {
+      fs.rmSync(dest, { recursive: true, force: true });
+      return { ok: false, error: `Repo is too large to keep (${(bytes / (1024 * 1024)).toFixed(1)} MB). Nothing saved.` };
+    }
+    const branch = await gitOps.currentBranch(dest);
+    const head = await gitOps.gitExec(['rev-parse', '--short', 'HEAD'], dest);
+    userWorkspace.rememberRepo(sender, { path: dest, name: `${owner}/${repo}`, url: repoUrl });
+    return {
+      ok: true,
+      repo: `${owner}/${repo}`,
+      url: repoUrl,
+      branch,
+      commit: head.ok ? String(head.stdout).trim() : null,
+      files,
+      sizeBytes: bytes,
+      keyFiles: found.slice(0, 8),
+      localPath: dest,
+      workspaceRelativePath: path.relative(process.cwd(), dest),
+      note: 'Public repo cloned to private workspace. Use send_file/send_document or file-reading tools to locate and send specific files the user requested.',
+    };
+  } catch (e) {
+    try { fs.rmSync(dest, { recursive: true, force: true }); } catch {}
+    return { ok: false, error: `Clone failed: ${e.message}` };
+  } finally {
+    _publicCloneActive.delete(sender);
+  }
+}
+
 async function toolPushToGithub(args, ctx) {
   const built = lastBuild.get(ctx.chatId);
   const repoUrl = args.repoUrl || config.github?.defaultRepoUrl || '';
@@ -4319,7 +4434,6 @@ async function toolGenerateImage(args, ctx) {
   const q = genQuota.consume(ctx.senderJid, 'image');
   if (!q.ok) return q;
   try {
-    try { dailyReport.bump('gens'); } catch {}
     // Prefer real http(s)/data URIs the model passed; never trust invented placeholders.
     let referenceImages = (args.referenceImages || []).filter((s) => /^https?:\/\//i.test(s) || /^data:image\//i.test(s));
     // Auto-attach the image from THIS turn (current or quoted).
@@ -4428,7 +4542,6 @@ async function toolGenerateVideo(args, ctx) {
   const q = genQuota.consume(ctx.senderJid, 'video');
   if (!q.ok) return q;
   try {
-    try { dailyReport.bump('gens'); } catch {}
     const seconds = Math.max(3, Math.min(12, Number(args.seconds) || 4));
     const frameRate = 24;
     let numFrames = Math.round(seconds * frameRate);
@@ -6977,25 +7090,50 @@ async function toolUnlockViewOnce(args, ctx) {
     if (ctx.quotedVideoBuffer) { await sendMedia('video', ctx.quotedVideoBuffer); return { ok: true, sent: dest }; }
     if (ctx.quotedAudioBuffer) { await sendMedia('audio', ctx.quotedAudioBuffer, ctx.quotedAudioMime); return { ok: true, sent: dest }; }
 
-    // Unwrap quoted view-once (all known wrappers)
+    // WhatsApp redacts quoted view-once media (no url/mediaKey). Prefer the
+    // original message captured when Nick first saw it, if still in memory.
     const ctxInfo = ctx.quotedContext
       || ctx.replyMessage?.message?.extendedTextMessage?.contextInfo
       || ctx.replyMessage?.message?.imageMessage?.contextInfo
       || ctx.replyMessage?.message?.videoMessage?.contextInfo
       || {};
-    let qm = ctx.quotedMessage
+    const qm = ctx.quotedMessage
       || ctxInfo.quotedMessage
       || ctx.replyMessage?.message?.extendedTextMessage?.contextInfo?.quotedMessage;
-    let inner = qm;
-    for (let i = 0; i < 6 && inner; i++) {
-      if (inner.viewOnceMessageV2?.message) { inner = inner.viewOnceMessageV2.message; continue; }
-      if (inner.viewOnceMessage?.message) { inner = inner.viewOnceMessage.message; continue; }
-      if (inner.viewOnceMessageV2Extension?.message) { inner = inner.viewOnceMessageV2Extension.message; continue; }
-      if (inner.ephemeralMessage?.message) { inner = inner.ephemeralMessage.message; continue; }
-      break;
-    }
+    const unwrapVo = (message) => {
+      let node = message;
+      for (let i = 0; i < 8 && node; i++) {
+        if (node.viewOnceMessageV2?.message) { node = node.viewOnceMessageV2.message; continue; }
+        if (node.viewOnceMessage?.message) { node = node.viewOnceMessage.message; continue; }
+        if (node.viewOnceMessageV2Extension?.message) { node = node.viewOnceMessageV2Extension.message; continue; }
+        if (node.ephemeralMessage?.message) { node = node.ephemeralMessage.message; continue; }
+        break;
+      }
+      return node;
+    };
+    const usableMedia = (node) => {
+      const m = node?.imageMessage || node?.videoMessage || node?.audioMessage;
+      return m?.mediaKey && (m.directPath || m.url) ? m : null;
+    };
+    const storedCandidates = ctx.originalVoCandidates
+      || (ctx.originalVoMessage ? [ctx.originalVoMessage] : []);
+    const candidateEntries = [
+      ...storedCandidates.filter(Boolean).map((m) => ({
+        node: m?.message ? unwrapVo(m.message) : null,
+        key: m?.key || null,
+      })),
+      { node: qm ? unwrapVo(qm) : null, key: null },
+    ];
+    const usableEntry = candidateEntries.find((e) => usableMedia(e.node));
+    const anyMediaEntry = candidateEntries.find((e) => e.node && (e.node.imageMessage || e.node.videoMessage || e.node.audioMessage));
+    const inner = usableEntry?.node || anyMediaEntry?.node;
     if (!inner) {
       return { ok: false, error: 'Reply directly to the view-once photo/video/voice, then ask: open view once / send to my dm.' };
+    }
+    if (!usableMedia(inner)) {
+      const d = ctx.voDebug;
+      const diag = d ? ` [ref:${d.id} exact:${d.exact} stored:${d.stored} usable:${d.usable}]` : '';
+      return { ok: false, error: 'That view-once has no recoverable media key. If Nick restarted after it arrived, ask the sender to send it again and reply with vv.' + diag };
     }
 
     const img = inner.imageMessage;
@@ -7006,8 +7144,9 @@ async function toolUnlockViewOnce(args, ctx) {
     }
 
     // Key MUST identify the original view-once message (stanzaId + participant)
-    const quotedParticipant = ctxInfo.participant || ctxInfo.participantPn || ctx.quotedParticipant || undefined;
-    const quotedId = ctxInfo.stanzaId || ctx.quotedStanzaId || 'vo';
+    const storedVoKey = usableEntry?.key || anyMediaEntry?.key || null;
+    const quotedParticipant = ctxInfo.participant || ctxInfo.participantPn || ctx.quotedParticipant || storedVoKey?.participant || undefined;
+    const quotedId = ctxInfo.stanzaId || ctx.quotedStanzaId || storedVoKey?.id || 'vo';
     const mediaContent = img ? { imageMessage: img } : vid ? { videoMessage: vid } : { audioMessage: aud };
     const mediaType = img ? 'image' : vid ? 'video' : 'audio';
     const mediaNode = img || vid || aud;
@@ -7036,6 +7175,8 @@ async function toolUnlockViewOnce(args, ctx) {
       else keyVariants.push(keyFor(fromMe, false));
     }
     if (quotedParticipant) keyVariants.push(keyFor(quotedFromMe, false));
+    // The stored original carries the authoritative key; try it first for reuploads.
+    if (storedVoKey?.id) keyVariants.unshift({ ...storedVoKey, remoteJid: ctx.chatId });
 
     async function streamToBuffer(stream) {
       const chunks = [];
@@ -7052,51 +7193,76 @@ async function toolUnlockViewOnce(args, ctx) {
       return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
     }
 
-    async function tryDownload(key, message) {
-      // 1) Baileys normal path (uses url/directPath already on the payload).
-      try {
-        const b = await downloadMediaMessage({ key, message }, 'buffer', {},
-          { logger: require('../logger') });
-        if (Buffer.isBuffer(b) && b.length > 10) return b;
-      } catch (e) { /* fall through */ }
+    // WhatsApp strips `url` from quoted view-once media. Baileys then rejects it as
+    // `"imageMessage" message is not a media message` because it checks for a url
+    // field. Rebuild the URL from directPath so its normal download path can run.
+    const { getUrlFromDirectPath } = require('@lordeagle21/baileys');
+    const mediaKeyName = img ? 'imageMessage' : vid ? 'videoMessage' : 'audioMessage';
+    const enrichedMedia = { ...mediaNode };
+    if (!enrichedMedia.url && enrichedMedia.directPath) {
+      try { enrichedMedia.url = getUrlFromDirectPath(enrichedMedia.directPath); } catch {}
+    }
+    const enrichedContent = { [mediaKeyName]: enrichedMedia };
 
-      // 2) Quoted view-once payloads often omit `url` while still having
-      //    mediaKey + directPath. Baileys' downloadMediaMessage rejects those with
-      //    `"imageMessage" message is not a media message`, so stream them directly.
-      if (mediaNode?.mediaKey && (mediaNode?.directPath || mediaNode?.url)) {
+    const downloadWithBaileys = async (key, payload) => {
+      const b = await downloadMediaMessage({ key, message: payload }, 'buffer', {},
+        { logger: require('../logger') });
+      return Buffer.isBuffer(b) && b.length > 10 ? b : null;
+    };
+
+    async function tryDownload(key) {
+      const errors = [];
+
+      // 1) Normal Baileys path — enriched payload first, then the original.
+      for (const payload of [enrichedContent, mediaContent]) {
         try {
-          const stream = await downloadContentFromMessage(mediaNode, mediaType);
-          const b = await streamToBuffer(stream);
-          if (Buffer.isBuffer(b) && b.length > 10) return b;
-        } catch (e) { /* fall through */ }
+          const b = await downloadWithBaileys(key, payload);
+          if (b) return { buffer: b, errors };
+        } catch (e) { errors.push(e?.message || String(e)); }
       }
 
-      // 3) Ask the sender's device to re-upload and supply a fresh url. This can
-      //    wait for the other device, so cap it and never hang the command.
+      // 2) Direct encrypted download. Bypasses Baileys' url validation entirely.
+      for (const node of [enrichedMedia, mediaNode]) {
+        if (!node?.mediaKey || (!node.directPath && !node.url)) continue;
+        for (const host of [undefined, 'mmg.whatsapp.net', 'media.whatsapp.net']) {
+          try {
+            const stream = await downloadContentFromMessage(node, mediaType, host ? { host } : {});
+            const b = await streamToBuffer(stream);
+            if (Buffer.isBuffer(b) && b.length > 10) return { buffer: b, errors };
+          } catch (e) { errors.push(e?.message || String(e)); }
+        }
+      }
+
+      // 3) Ask the sender's device to re-upload with a fresh url. Capped so the
+      //    command can never hang waiting on an offline device.
       if (quotedId !== 'vo' && typeof ctx.sock?.updateMediaMessage === 'function') {
         try {
-          const updated = await withTimeout(ctx.sock.updateMediaMessage({ key, message }), 8000);
-          if (Buffer.isBuffer(updated) && updated.length > 10) return updated;
-          const b = await downloadMediaMessage(
-            { key, message: updated?.message || message }, 'buffer', {},
-            { logger: require('../logger') }
-          );
-          if (Buffer.isBuffer(b) && b.length > 10) return b;
-        } catch (e) { /* fall through */ }
+          const updated = await withTimeout(ctx.sock.updateMediaMessage({ key, message: mediaContent }), 8000);
+          if (Buffer.isBuffer(updated) && updated.length > 10) return { buffer: updated, errors };
+          for (const payload of [updated?.message || mediaContent, enrichedContent]) {
+            try {
+              const b = await downloadWithBaileys(key, payload);
+              if (b) return { buffer: b, errors };
+            } catch (e) { errors.push(e?.message || String(e)); }
+          }
+        } catch (e) { errors.push(e?.message || String(e)); }
       }
-      return null;
+      return { buffer: null, errors };
     }
 
     let buf = null;
-    let lastErr = null;
+    const allErrors = [];
     for (const key of keyVariants) {
+      let result;
       try {
-        buf = await tryDownload(key, mediaContent);
-      } catch (e) { lastErr = e; }
-      if (buf) break;
+        result = await tryDownload(key);
+      } catch (e) { allErrors.push(e?.message || String(e)); continue; }
+      allErrors.push(...(result?.errors || []));
+      if (result?.buffer) { buf = result.buffer; break; }
     }
     if (!buf) {
-      const why = lastErr?.message || 'the media is no longer available';
+      const why = [...new Set(allErrors)].filter(Boolean).slice(0, 2).join('; ')
+        || 'the media is no longer available';
       return { ok: false, error: `Could not download that view-once (${why}). It may be expired or already opened.` };
     }
 
@@ -7562,9 +7728,11 @@ async function toolSearchMusic(args, ctx) {
 
 async function toolSendVoiceNote(args, ctx) {
   try {
-    const text = String(args?.text || '').trim();
+    let text = String(args?.text || '').trim();
+    // Never speak raw @mention tokens or phone numbers — TTS would read every digit aloud.
+    text = text.replace(/@\+?\d{6,}\b/g, '').replace(/\+?\d{7,}\b/g, '').replace(/\s{2,}/g, ' ').trim();
     if (!text) {
-      return { ok: false, error: 'No text provided for the voice note. Ask the user what to say, then call again with text.' };
+      return { ok: false, error: 'No speakable text provided for the voice note (mentions/phone numbers are not spoken). Ask the user what to say, then call again with text.' };
     }
     // speak() returns Opus OGG already (young female Jenny + ffmpeg)
     const speech = await tts.speak(text, {
@@ -7970,8 +8138,6 @@ async function toolQwenVision(args, ctx) {
 async function toolQwenImage(args, ctx) {
   const q = genQuota.consume(ctx.senderJid, 'image');
   if (!q.ok) return q;
-  try { dailyReport.bump('gens'); } catch {}
-
   try {
     const data = await scrapers.qwenTextToImage(args.prompt);
     const source = data?.url || data?.image || data?.image_url || data?.result?.url || (data?.b64_json ? Buffer.from(data.b64_json, 'base64') : null);
@@ -8129,6 +8295,7 @@ const IMPL = {
   run_subagents: toolRunSubagents,
   repo_work: toolRepoWork,
   repo_memory: toolRepoMemory,
+  git_clone_public: toolGitClonePublic,
   github_connect: toolGithubConnect,
   github_disconnect: toolGithubDisconnect,
   github_connection_status: toolGithubConnectionStatus,
@@ -9103,7 +9270,7 @@ async function toolAgentCapabilities(args, ctx) {
     mode: 'agent',
     capabilities: {
       research: ['web_search', 'search', 'news', 'scrape_webpage', 'browser_navigate', 'browser_screenshot', 'browser_scroll', 'browser_click', 'browser_type', 'browser_screen_record', 'browser_extract'],
-      code: ['build_project', 'build_website', 'preview_website', 'repo_work', 'push_to_github', 'run_subagents', 'linux_shell', 'server_exec', 'npm_search'],
+      code: ['build_project', 'build_website', 'preview_website', 'repo_work', 'git_clone_public', 'push_to_github', 'run_subagents', 'linux_shell', 'server_exec', 'npm_search'],
       github: ['github_connect', 'github_create_repo', 'github_create_issue', 'github_read_file', 'github_upsert_file', 'github_list_repos'],
       media: ['generate_image', 'generate_video', 'ytmp3', 'search_download_video', 'make_sticker', 'convert_audio', 'gofile_upload'],
       memory: ['todo_add', 'todo_list', 'todo_complete', 'note_save', 'note_list', 'set_reminder', 'proactive_add'],
