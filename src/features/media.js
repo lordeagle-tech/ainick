@@ -1339,13 +1339,49 @@ async function bufferToSticker(buffer) {
   }
 }
 
-async function videoBufferToSticker(buffer) {
+async function audioToOpusOgg(buffer, seconds = 8) {
+  const ffmpeg = process.env.FFMPEG_BIN || require('ffmpeg-static');
+  if (!Buffer.isBuffer(buffer) || !buffer.length) throw new Error('No audio data to convert.');
+  const duration = Math.max(1, Math.min(10, Math.round(Number(seconds) || 8)));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nickai-stka-'));
+  const inFile = path.join(dir, 'input-media');
+  const outFile = path.join(dir, 'audio.ogg');
+  try {
+    fs.writeFileSync(inFile, buffer);
+    await execFileP(ffmpeg, [
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-i', inFile,
+      '-vn', '-map', '0:a:0',
+      '-t', String(duration),
+      '-af', 'aresample=48000:async=1:first_pts=0',
+      '-c:a', 'libopus',
+      '-b:a', '48k',
+      '-vbr', 'on',
+      '-compression_level', '10',
+      '-ac', '1',
+      '-ar', '48000',
+      '-application', 'audio',
+      '-avoid_negative_ts', 'make_zero',
+      '-f', 'ogg',
+      outFile,
+    ], { timeout: 60000, maxBuffer: 1024 * 1024 });
+    const data = fs.readFileSync(outFile);
+    if (data.length < 200) throw new Error('Audio is empty or too short.');
+    if (data.length > 950 * 1024) throw new Error('Sound sticker audio must be under 1 MB.');
+    return data;
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+}
+
+async function videoBufferToSticker(buffer, options = {}) {
   const ffmpeg = process.env.FFMPEG_BIN || require('ffmpeg-static');
   if (!Buffer.isBuffer(buffer) || !buffer.length) throw new Error('No video data was provided.');
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nickai-sticker-'));
   const inputPath = path.join(dir, 'input-video');
   const outputPath = path.join(dir, 'sticker.webp');
+  const requestedSeconds = Math.max(1, Math.min(10, Math.round(Number(options.seconds) || 10)));
   try {
     fs.writeFileSync(inputPath, buffer);
     for (const profile of [
@@ -1363,7 +1399,7 @@ async function videoBufferToSticker(buffer) {
         '-y', '-hide_banner', '-loglevel', 'error', '-i', inputPath,
         '-an', '-vf', filter, '-c:v', 'libwebp_anim', '-loop', '0',
         '-lossless', '0', '-q:v', String(profile.quality), '-compression_level', '6',
-        '-vsync', '0', outputPath,
+        '-vsync', '0', '-t', String(requestedSeconds), outputPath,
       ], { timeout: 60000, maxBuffer: 1024 * 1024 });
 
       if (fs.statSync(outputPath).size <= 500 * 1024) {
@@ -1381,6 +1417,18 @@ async function videoBufferToSticker(buffer) {
       logger.warn({ err: e.message }, 'sticker temporary-file cleanup failed');
     }
   }
+}
+
+async function makeVideoSticker(buffer, options = {}) {
+  const seconds = Math.max(1, Math.min(10, Math.round(Number(options.seconds) || 10)));
+  const stickerBuffer = await videoBufferToSticker(buffer, { seconds });
+  let audioBuffer = null;
+  try {
+    audioBuffer = await audioToOpusOgg(buffer, seconds);
+  } catch (e) {
+    logger.warn({ err: e.message }, 'video sticker audio extraction failed; sending silent sticker');
+  }
+  return { stickerBuffer, audioBuffer, seconds, isAnimated: true };
 }
 
 function listStickers() {
@@ -1430,7 +1478,7 @@ function clearMissing() {
   return { dropped, remaining: keep.length };
 }
 
-module.exports = { saveSticker, getRandom, count, bufferToSticker, videoBufferToSticker, listStickers, clearAll, clearMissing, STORAGE_DIR };
+module.exports = { saveSticker, getRandom, count, bufferToSticker, videoBufferToSticker, makeVideoSticker, audioToOpusOgg, listStickers, clearAll, clearMissing, STORAGE_DIR };
 
 
 });

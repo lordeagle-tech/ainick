@@ -5,7 +5,7 @@ const stickers = require('../features').stickers;
 const logger = require('../logger');
 
 const menuCommands = ['sticker', 's'];
-const usageText = 'Send or reply to an image or video with `sticker` (or `s`) to convert it.';
+const usageText = 'Send or reply to an image or video with `sticker` (or `s`) to convert it. Short videos become animated stickers with sound when possible.';
 
 async function route(ctx, input) {
   const parsed = commandPrefix.parseCommand(input);
@@ -38,7 +38,14 @@ async function handleMedia(_ctx, input, imageBuffer, videoBuffer) {
   }
 
   try {
-    return { handled: true, stickerBuffer: await stickers.videoBufferToSticker(videoBuffer) };
+    const out = await stickers.makeVideoSticker(videoBuffer, { seconds: 10 });
+    return {
+      handled: true,
+      stickerBuffer: out.stickerBuffer,
+      audioBuffer: out.audioBuffer || null,
+      isAnimated: true,
+      seconds: out.seconds || 10,
+    };
   } catch (e) {
     logger.warn({ err: e.message }, 'video sticker conversion failed');
     return {

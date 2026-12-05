@@ -713,7 +713,7 @@ async function handleIncoming(msg) {
       try {
         const moderation = require('../features').moderation;
         const groupSettings = moderation.getSettings(jid);
-        const blockedSticker = groupSettings.antisticker && !!mt.stickerMessage;
+        const blockedSticker = groupSettings.antisticker && !!(mt.stickerMessage || mt.audioStickerMessage);
         if (blockedSticker) {
           groupMediaModerationTriggered = true;
           const groupMeta = await cachedGroupMeta(sock, jid);
@@ -751,9 +751,13 @@ async function handleIncoming(msg) {
 
     // --- stickers ---
     // Save every sticker; only a direct reply to the bot can trigger a response.
-    if (mt.stickerMessage) {
+    // audioStickerMessage is a voice/audio sticker (Baileys 4+ / WhatsApp audio stickers).
+    const audioStickerMsg = mt.audioStickerMessage?.message?.stickerMessage || null;
+    const stickerMsg = mt.stickerMessage || audioStickerMsg;
+    if (stickerMsg) {
       try {
-        const stickerCtx = mt.stickerMessage?.contextInfo || {};
+        const isVoiceSticker = !!audioStickerMsg;
+        const stickerCtx = stickerMsg?.contextInfo || {};
         const quotedId = stickerCtx.stanzaId || stickerCtx.quotedMessageId;
         const isReplyToBot = !!quotedId && (isGroup
           ? autoreply.isTrackedBotMessageReplied(msg)
@@ -765,9 +769,12 @@ async function handleIncoming(msg) {
           if (memoryUserId) memory.ensureScoped(jid, memoryUserId);
         }
 
-        const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
-        stickers.saveSticker(buffer, { chatId: jid, senderId: numFromJid(senderJid) });
-        const reply = ['😂 I see you!', 'Haha, nice one 😭', 'That sticker says enough 😂', '🤣🤣', 'I got you 😎'];
+        const downloadMsg = audioStickerMsg ? { ...msg, message: { stickerMessage: audioStickerMsg } } : msg;
+        const buffer = await downloadMediaMessage(downloadMsg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
+        if (buffer?.length) stickers.saveSticker(buffer, { chatId: jid, senderId: numFromJid(senderJid), voice: isVoiceSticker });
+        const reply = isVoiceSticker
+          ? ['😂 That voice sticker got me!', 'Lmaoo I heard that one 😭', 'Voice sticker battle? bet 😂', '🤣 I felt that audio sticker', 'Okay that one was loud 😎']
+          : ['😂 I see you!', 'Haha, nice one 😭', 'That sticker says enough 😂', '🤣🤣', 'I got you 😎'];
 
         // Only a sticker reply to one of Nick's messages triggers an automatic sticker.
         const now = Date.now();
@@ -1860,8 +1867,30 @@ if (/^(self[- ]?fix|fix yourself|health check)$/i.test(rawText) && perms.isOwner
     if (mediaPluginResult.handled) {
       if (mediaPluginResult.stickerBuffer) {
         try {
-          const sent = await sock.sendMessage(jid, { sticker: mediaPluginResult.stickerBuffer }, { quoted: msg });
+          let sent = null;
+          const stickerBuffer = mediaPluginResult.stickerBuffer;
+          const audioBuffer = Buffer.isBuffer(mediaPluginResult.audioBuffer) && mediaPluginResult.audioBuffer.length
+            ? mediaPluginResult.audioBuffer
+            : null;
+          if (audioBuffer) {
+            try {
+              sent = await sock.sendMessage(jid, {
+                audioSticker: {
+                  sticker: stickerBuffer,
+                  audio: audioBuffer,
+                  isAnimated: mediaPluginResult.isAnimated !== false,
+                  seconds: mediaPluginResult.seconds || 8,
+                },
+              }, { quoted: msg });
+            } catch (e) {
+              logger.warn({ err: e.message }, 'audio sticker send failed; falling back to plain sticker');
+            }
+          }
+          if (!sent) {
+            sent = await sock.sendMessage(jid, { sticker: stickerBuffer }, { quoted: msg });
+          }
           if (!sent?.key) return sendCommandText(jid, 'I converted the sticker but WhatsApp could not confirm sending it.');
+          try { stickers.saveSticker(stickerBuffer, { chatId: jid, senderId: numFromJid(senderJid) }); } catch {}
           autoreply.addBotMessage(sent.key);
           return;
         } catch (e) {
