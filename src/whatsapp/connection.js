@@ -3,7 +3,6 @@ const {
   default: makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
-  fetchLatestBaileysVersion,
   Browsers,
 } = baileys;
 const makeCacheableSignalKeyStore = baileys.makeCacheableSignalKeyStore || ((keys) => keys);
@@ -192,19 +191,11 @@ async function connect(onSocket) {
     const { state, saveCreds } = await useMultiFileAuthState(dir);
     await ensurePairingNumber(state.creds);
 
-    let version;
-    try {
-      const latest = await fetchLatestBaileysVersion();
-      version = latest?.version;
-    } catch (e) {
-      logger.warn({ err: e.message }, 'Baileys version lookup failed; using default');
-    }
-
     const baileysLogger = pino({ level: process.env.BAILEYS_LOG_LEVEL || 'silent' });
     const needsPairing = !state.creds?.registered;
 
     const sock = makeWASocket({
-      ...(version ? { version } : {}),
+      autoUpdateWaWebVersion: true,
       auth: {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(state.keys, baileysLogger),
