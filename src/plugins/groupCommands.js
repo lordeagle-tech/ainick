@@ -17,6 +17,7 @@ const jidResolver = require('../utils/jidResolver');
 const TIMER_LIMIT_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_TAGS = 100;
 const MAX_BULK_REMOVALS = 10;
+const GROUP_UPDATE_BATCH_SIZE = 10;
 const timers = new Map();
 const groupLog = new Collection('group_chat_log', {});
 
@@ -143,9 +144,12 @@ function helpText() {
     `• ${p('groupinfo')}, ${p('members')}, ${p('groupstats')} — group details`,
     `• ${p('gcname name')}, ${p('gcdesc text')}, ${p('gcpp')} — group profile`,
     `• ${p('close')} / ${p('open')}, ${p('lockgroup')} / ${p('unlockgroup')} — group settings`,
-    `• ${p('antilink on|off')}, ${p('antisticker on|off')}, ${p('antiviewonce on|off')} — moderation`,
+    `• ${p('antilink on|off')} — delete links; ${p('antilink kick [on|off]')} — also remove the sender`,
+    `• ${p('antisticker on|off')}, ${p('antiviewonce on|off')} — moderation`,
+    `• ${p('approve @member')} / ${p('reject @member')} — approve or reject one pending join request (mention or reply)`,
+    `• ${p('approveall')} / ${p('rejectall')} — process all pending join requests`,
     `• ${p('kick @member')}, ${p('promote @member')}, ${p('demote @member')}, ${p('warn @member')}`,
-    `• ${p('kickall confirm')} and ${p('kickinactive 30 confirm')} — owner-only, limited bulk removals`,
+    `• ${p('kick all')} — immediately demote admins, then remove members; owner-only, with Nick, configured owners, and the group creator protected`,
     'Use the configured command prefix when one is set.',
   ].join('\n');
 }
@@ -266,6 +270,99 @@ async function handleBulkKick(ctx, name, tail) {
   } catch (e) {
     return { handled: true, text: `Could not remove members: ${e.message}` };
   }
+}
+
+async function handleKickAll(ctx) {
+  if (!isOwner(ctx)) return { handled: true, text: messageLayout.accessDenied('owner') };
+  const denial = requireGroup(ctx, true);
+  if (denial) return { handled: true, text: denial };
+
+  let meta;
+  try {
+    meta = await groupAdmin.getMetadata(ctx.sock, ctx.chatId);
+  } catch (e) {
+    return { handled: true, text: `Could not read group members: ${e.message}` };
+  }
+  if (!meta || !Array.isArray(meta.participants)) {
+    return { handled: true, text: 'Could not read the group member list; no changes were made.' };
+  }
+
+  const participants = meta.participants;
+  const botIds = [...new Set([
+    ...botJids(ctx),
+    ctx.sock?.user?.id,
+    ctx.sock?.user?.lid,
+    ctx.sock?.authState?.creds?.me?.id,
+    ctx.sock?.authState?.creds?.me?.lid,
+  ].filter(Boolean).map(String))];
+  const ownerIds = meta.owner ? [String(meta.owner)] : [];
+  const participantIds = (participant) => [
+    participant?.id,
+    participant?.jid,
+    participant?.lid,
+    participant?.phoneNumber,
+    participant?.participantPn,
+    participant?.participantAlt,
+  ].filter(Boolean).map(String);
+  const matchesIdentity = (id, candidates) => candidates.some((candidate) =>
+    String(candidate) === String(id)
+    || (numFromJid(id) && numFromJid(id) === numFromJid(candidate))
+  );
+  const isProtected = (participant) => {
+    const ids = participantIds(participant);
+    const role = String(participant?.admin ?? participant?.role ?? '').toLowerCase();
+    return ids.some((id) => matchesIdentity(id, botIds) || matchesIdentity(id, ownerIds))
+      || roles.isOwner(ids)
+      || ['superadmin', 'super-admin'].includes(role);
+  };
+  const demoteTargets = participants
+    .filter((participant) => isParticipantAdmin(participant) && !isProtected(participant))
+    .map(participantJid)
+    .filter(Boolean);
+  const removeTargets = participants
+    .filter((participant) => !isProtected(participant))
+    .map(participantJid)
+    .filter(Boolean);
+
+  const updateParticipants = async (targets, action) => {
+    const result = { succeeded: 0, failures: [] };
+    for (let i = 0; i < targets.length; i += GROUP_UPDATE_BATCH_SIZE) {
+      const batch = targets.slice(i, i + GROUP_UPDATE_BATCH_SIZE);
+      try {
+        const responses = await ctx.sock.groupParticipantsUpdate(ctx.chatId, batch, action);
+        for (let index = 0; index < batch.length; index += 1) {
+          const target = batch[index];
+          const response = Array.isArray(responses)
+            ? responses.find((entry) => String(entry?.jid || '') === String(target)) || responses[index]
+            : null;
+          if (String(response?.status || '') === '200') {
+            result.succeeded += 1;
+          } else {
+            result.failures.push(`${action} ${target}: ${response?.status || 'no result'}`);
+          }
+        }
+      } catch (e) {
+        result.failures.push(...batch.map((target) => `${action} ${target}: ${e.message}`));
+      }
+    }
+    return result;
+  };
+
+  const demoted = await updateParticipants(demoteTargets, 'demote');
+  const removed = await updateParticipants(removeTargets, 'remove');
+  const failures = [...demoted.failures, ...removed.failures];
+  if (failures.length) {
+    const details = failures.slice(0, 5).join('; ');
+    const remaining = failures.length > 5 ? `; and ${failures.length - 5} more` : '';
+    return {
+      handled: true,
+      text: `⚠️ Kick all finished with ${failures.length} failed action(s). Demoted ${demoted.succeeded} admin(s); removed ${removed.succeeded} member(s). ${details}${remaining}`,
+    };
+  }
+  return {
+    handled: true,
+    text: `✅ Kick all complete. Demoted ${demoted.succeeded} admin(s); removed ${removed.succeeded} member(s). Nick, configured owners, and the group creator were protected.`,
+  };
 }
 
 async function route(ctx, input) {
@@ -419,6 +516,7 @@ async function route(ctx, input) {
     return { handled: true, text: `Set your birthday with ${name} MM/DD (for example, ${name} 8/24). Use ${name} remove to clear it.` };
   }
   if (['kickall', 'kickinactive', 'purgeinactive', 'removeinactive'].includes(name)) return handleBulkKick(ctx, name, tail);
+  if (name === 'kick' && /^all(?:\s+confirm)?$/i.test(tail)) return handleKickAll(ctx);
 
   if (name === 'add') {
     const denial = requireGroup(ctx, true);
@@ -482,6 +580,24 @@ async function route(ctx, input) {
     antibadword: 'antibadword', antisticker: 'antisticker', nostic: 'antisticker', nosticker: 'antisticker',
     antispam: 'antiflood', antiviewonce: 'antiviewonce', antivo: 'antiviewonce', antiview: 'antiviewonce',
   };
+  if (name === 'antilink' && /^kick(?:\s+(?:on|off|enable|disable))?$/i.test(tail)) {
+    const denial = requireGroup(ctx, false);
+    if (denial) return { handled: true, text: denial };
+    const action = tail.replace(/^kick\s*/i, '').toLowerCase();
+    const enabled = !/^(?:off|disable)$/.test(action);
+    const settings = moderation.getSettings(ctx.chatId);
+    moderation.updateSettings(ctx.chatId, {
+      ...(enabled ? { antilink: true } : {}),
+      antilinkKick: enabled,
+    });
+    const antilinkEnabled = enabled || settings.antilink;
+    return {
+      handled: true,
+      text: enabled
+        ? '🛡️ Anti-link is ON: links from non-admins will be deleted and the sender removed.'
+        : `🛡️ Anti-link kick is OFF. Link deletion is ${antilinkEnabled ? 'still ON' : 'OFF'}.`,
+    };
+  }
   if (settingAliases[name]) {
     const denial = requireGroup(ctx, false);
     if (denial) return { handled: true, text: denial };
@@ -499,7 +615,10 @@ async function route(ctx, input) {
       const adminDenial = requireGroup(ctx, botGate);
       if (adminDenial) return { handled: true, text: adminDenial };
     }
-    moderation.updateSettings(ctx.chatId, { [key]: enabled });
+    moderation.updateSettings(ctx.chatId, {
+      [key]: enabled,
+      ...(key === 'antilink' && !enabled ? { antilinkKick: false } : {}),
+    });
     return { handled: true, text: `🛡️ ${key} is now *${enabled ? 'ON' : 'OFF'}* in this group.` };
   }
   if (name === 'addbadword') {

@@ -4,6 +4,7 @@ const {
   useMultiFileAuthState,
   DisconnectReason,
   Browsers,
+  fetchLatestBaileysVersion,
 } = baileys;
 const makeCacheableSignalKeyStore = baileys.makeCacheableSignalKeyStore || ((keys) => keys);
 const path = require('path');
@@ -38,6 +39,8 @@ let pairingInFlight = false;
 let pairingCodeIssuedAt = 0;
 /** Last pairing code, retained for grace-window state and diagnostics. */
 let lastPairingCode = null;
+/** Cached WA web version — fetched once per process to avoid repeated lookups. */
+let cachedVersion = null;
 
 const PING_INTERVAL_MS = Number(process.env.WS_PING_INTERVAL_MS || 45000);
 const PING_TIMEOUT_MS = Number(process.env.WS_PING_TIMEOUT_MS || 25000);
@@ -180,6 +183,23 @@ async function requestPairing(sock) {
   pairingInFlight = false;
 }
 
+async function resolveVersion() {
+  if (cachedVersion) return cachedVersion;
+  try {
+    if (typeof fetchLatestBaileysVersion === 'function') {
+      const latest = await fetchLatestBaileysVersion();
+      if (latest?.version) {
+        cachedVersion = latest.version;
+        logger.info({ version: cachedVersion, isLatest: latest.isLatest }, 'using WA web version');
+        return cachedVersion;
+      }
+    }
+  } catch (e) {
+    logger.warn({ err: e.message }, 'failed to fetch latest WA web version; letting Baileys resolve');
+  }
+  return undefined;
+}
+
 async function connect(onSocket) {
   if (activeSocket && activeSocket.ws?.readyState === 1) return activeSocket;
   if (connectInProgress) return activeSocket;
@@ -193,9 +213,13 @@ async function connect(onSocket) {
 
     const baileysLogger = pino({ level: process.env.BAILEYS_LOG_LEVEL || 'silent' });
     const needsPairing = !state.creds?.registered;
+    const version = await resolveVersion();
 
     const sock = makeWASocket({
-      autoUpdateWaWebVersion: true,
+      ...(version ? { version } : {}),
+      // We manage reconnects ourselves (pairing grace / backoff). Disable the
+      // fork's built-in autoReconnect to avoid double connections/conflicts.
+      autoReconnect: false,
       auth: {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(state.keys, baileysLogger),
@@ -204,16 +228,20 @@ async function connect(onSocket) {
       logger: baileysLogger,
       printQRInTerminal: false,
       syncFullHistory: false,
-      fireInitQueries: false,
       markOnlineOnConnect: true,
       emitOwnEvents: true,
       // Longer timeout while pairing so the socket does not die before you type the code.
       connectTimeoutMs: needsPairing || isInPairingGrace() ? PAIRING_CONNECT_TIMEOUT_MS : 60000,
       defaultQueryTimeoutMs: 60000,
       keepAliveIntervalMs: 25000,
+      retryRequestDelayMs: 2000,
+      shouldSyncHistoryMessage: () => false,
       getMessage: async (key) => {
         const id = key?.id;
-        if (id && msgStore.has(id)) return msgStore.get(id)?.message || undefined;
+        if (id && msgStore.has(id)) {
+          const msg = msgStore.get(id);
+          return msg?.message || undefined;
+        }
         return undefined;
       },
     });
@@ -232,13 +260,12 @@ async function connect(onSocket) {
     sock.ev.on('connection.update', (update) => {
       const { connection, lastDisconnect, qr } = update;
 
-      // Official Baileys pattern: request pairing code when the `qr` event fires
-      // (even in pairing-code mode the event is emitted as the readiness signal).
+      // Request pairing code when the `qr` event fires (readiness signal) or as a
+      // fallback when connecting/open without a registered session.
       if (!sock.authState.creds.registered) {
         if (qr) {
           requestPairing(sock).catch(() => {});
         } else if ((connection === 'connecting' || connection === 'open') && !pairingRequested && !pairingInFlight) {
-          // Fallback trigger if qr event is delayed.
           requestPairing(sock).catch(() => {});
         }
       }
@@ -251,6 +278,7 @@ async function connect(onSocket) {
         } catch {}
         reconnectAttempts = 0;
         pairingRequested = true;
+        pairingInFlight = false;
         pairingCodeIssuedAt = 0;
         lastPairingCode = null;
 
@@ -289,7 +317,7 @@ async function connect(onSocket) {
                 sock.__missedPongs = (sock.__missedPongs || 0) + 1;
                 if (sock.__missedPongs >= 2) {
                   logger.warn({ jid: sock.user?.id || 'unknown', missed: sock.__missedPongs }, 'ping watchdog: no pong x2, forcing reconnect');
-                  sock.end(new Error('WebSocket watchdog timeout — no pong received'));
+                  try { sock.end(new Error('WebSocket watchdog timeout — no pong received')); } catch {}
                   return;
                 }
                 logger.warn({ missed: sock.__missedPongs }, 'ping watchdog: missed pong, will retry before reconnect');
@@ -297,7 +325,7 @@ async function connect(onSocket) {
                 sock.__missedPongs = 0;
               }
               pingPending = true;
-              try { sock.ws.ping(); } catch {}
+              try { if (typeof sock.ws.ping === 'function') sock.ws.ping(); } catch {}
               setTimeout(() => { pingPending = false; }, PING_TIMEOUT_MS);
             } catch {}
           }, PING_INTERVAL_MS);
@@ -314,10 +342,16 @@ async function connect(onSocket) {
           ?? lastDisconnect?.error?.output?.payload?.statusCode
           ?? lastDisconnect?.error?.status;
         const errMsg = lastDisconnect?.error?.message || '';
-        const loggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401 || /logged out/i.test(errMsg);
-        const timedOut = statusCode === DisconnectReason.timedOut || statusCode === 408 || /timed out|timeout/i.test(errMsg);
+        const loggedOut = statusCode === DisconnectReason.loggedOut
+          || statusCode === 401
+          || /logged out/i.test(errMsg);
+        const timedOut = statusCode === DisconnectReason.timedOut
+          || statusCode === 408
+          || /timed out|timeout/i.test(errMsg);
+        const restartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515;
+        const badSession = statusCode === DisconnectReason.badSession || statusCode === 500;
 
-        logger.warn({ code: statusCode, loggedOut, timedOut, errMsg, inGrace: isInPairingGrace() }, 'connection closed');
+        logger.warn({ code: statusCode, loggedOut, timedOut, restartRequired, badSession, errMsg, inGrace: isInPairingGrace() }, 'connection closed');
 
         // ----- PAIRING GRACE WINDOW -----
         // If we already gave the user a code and they haven't finished linking yet,
@@ -340,9 +374,9 @@ async function connect(onSocket) {
         }
 
         const clearOnLogout = process.env.CLEAR_SESSION_ON_LOGOUT !== 'false';
-        if (loggedOut && clearOnLogout) {
-          logger.error('WhatsApp session is dead (401/loggedOut). Clearing sessions so a NEW pairing code can be issued on next connect.');
-          archiveDeadSession(`logout_${statusCode || '401'}`);
+        if ((loggedOut || badSession) && clearOnLogout) {
+          logger.error({ statusCode, badSession }, 'WhatsApp session is dead. Clearing sessions so a NEW pairing code can be issued on next connect.');
+          archiveDeadSession(`logout_${statusCode || (badSession ? 'bad_session' : '401')}`);
           pairingRequested = false;
           pairingCodeIssuedAt = 0;
           lastPairingCode = null;
@@ -356,13 +390,25 @@ async function connect(onSocket) {
           return;
         }
 
-        if (/conflict/i.test(errMsg)) {
-          logger.warn('Session conflict — wait 45s (stop other bot instances / WhatsApp Web using this number).');
+        if (/conflict/i.test(errMsg) || statusCode === DisconnectReason.connectionReplaced) {
+          logger.warn('Session conflict/replaced — wait 45s (stop other bot instances / WhatsApp Web using this number).');
           if (!reconnectTimer) {
             reconnectTimer = setTimeout(async () => {
               reconnectTimer = null;
               try { await connect(onSocket); } catch (e) { logger.error({ err: e.message }, 'conflict reconnect failed'); }
             }, 45000);
+          }
+          return;
+        }
+
+        // Restart required (515): reconnect immediately as Baileys expects.
+        if (restartRequired) {
+          logger.info('Restart required by WhatsApp — reconnecting now.');
+          if (!reconnectTimer) {
+            reconnectTimer = setTimeout(async () => {
+              reconnectTimer = null;
+              try { await connect(onSocket); } catch (e) { logger.error({ err: e.message }, 'restart reconnect failed'); }
+            }, 1500);
           }
           return;
         }

@@ -6,11 +6,11 @@ runtime.define("autoPresence", "autoPresence.js", function(module, exports, requ
 const { Collection } = require('../db');
 
 const settings = new Collection('auto_presence', {
-  global: { statusView: true, typing: true },
+  global: { statusView: true, typing: true, autoRead: true },
 });
 
 function getSettings() {
-  return { statusView: true, typing: true, ...settings.get('global', {}) };
+  return { statusView: true, typing: true, autoRead: true, ...settings.get('global', {}) };
 }
 
 function setEnabled(feature, enabled) {
@@ -24,8 +24,10 @@ module.exports = {
   getSettings,
   isStatusViewEnabled: () => getSettings().statusView,
   isTypingEnabled: () => getSettings().typing,
+  isAutoReadEnabled: () => getSettings().autoRead,
   setStatusViewEnabled: (enabled) => setEnabled('statusView', enabled),
   setTypingEnabled: (enabled) => setEnabled('typing', enabled),
+  setAutoReadEnabled: (enabled) => setEnabled('autoRead', enabled),
 };
 });
 

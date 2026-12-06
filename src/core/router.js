@@ -236,7 +236,7 @@ function buildMenuText(isOwner = false) {
   }).format(now));
   const greetEmoji = nairobiHour < 12 ? '☀️' : nairobiHour < 18 ? '🌤️' : '🌙';
   const ownerSection = isOwner
-    ? `\n\n╭─〘 *𝐎𝐖𝐍𝐄𝐑 𝐂𝐎𝐍𝐓𝐑𝐎𝐋𝐒* 〙\n│ ❐➻ \`${commandPlugins.getPrefix()}owner menu\` — full owner command list\n│ ❐➻ \`${commandPlugins.getPrefix()}owner status\` — check bot status\n│ ❐➻ \`${commandPlugins.getPrefix()}model\` — view or switch the AI provider\n│ ❐➻ \`${commandPlugins.getPrefix()}private\` / \`${commandPlugins.getPrefix()}public\` — change access mode\n│ ❐➻ \`${commandPlugins.getPrefix()}clear memory here\` — wipe this chat's captured memory\n│ ❐➻ \`${commandPlugins.getPrefix()}clear memory all\` — wipe all captured memory\n│ ❐➻ \`${commandPlugins.getPrefix()}autostatus view on/off\` — auto-view statuses\n│ ❐➻ \`${commandPlugins.getPrefix()}autotyping on/off\` — auto typing indicator\n│ ❐➻ \`${commandPlugins.getPrefix()}test call <message>\` — dry-run the call gate\n│ ❐➻ \`${commandPlugins.getPrefix()}memory backup\` / \`memory restore <id>\`\n╰──────────⊷`
+    ? `\n\n╭─〘 *𝐎𝐖𝐍𝐄𝐑 𝐂𝐎𝐍𝐓𝐑𝐎𝐋𝐒* 〙\n│ ❐➻ \`${commandPlugins.getPrefix()}owner menu\` — full owner command list\n│ ❐➻ \`${commandPlugins.getPrefix()}owner status\` — check bot status\n│ ❐➻ \`${commandPlugins.getPrefix()}model\` — view or switch the AI provider\n│ ❐➻ \`${commandPlugins.getPrefix()}private\` / \`${commandPlugins.getPrefix()}public\` — change access mode\n│ ❐➻ \`${commandPlugins.getPrefix()}clear memory here\` — wipe this chat's captured memory\n│ ❐➻ \`${commandPlugins.getPrefix()}clear memory all\` — wipe all captured memory\n│ ❐➻ \`${commandPlugins.getPrefix()}autostatus view on/off\` — auto-view statuses\n│ ❐➻ \`${commandPlugins.getPrefix()}autotyping on/off\` — auto typing indicator\n│ ❐➻ \`${commandPlugins.getPrefix()}autoread on/off\` — automatically read incoming text\n│ ❐➻ \`${commandPlugins.getPrefix()}test call <message>\` — dry-run the call gate\n│ ❐➻ \`${commandPlugins.getPrefix()}memory backup\` / \`memory restore <id>\`\n╰──────────⊷`
     : '';
   return `╭─〘 *𝐍𝐈𝐂𝐊 𝐀𝐈* 〙
 ┃❍ ʙᴏᴛ ɴᴀᴍᴇ 「 *𝗡𝗜𝗖𝗞 𝗔𝗜* 」
@@ -1289,6 +1289,14 @@ if (/^(self[- ]?fix|fix yourself|health check)$/i.test(rawText) && perms.isOwner
             } catch (e) {
               logger.warn({ jid, reason, err: e.message }, 'group moderation delete failed');
             }
+            if (reason === 'external link' && settings.antilink && settings.antilinkKick) {
+              try {
+                await sock.groupParticipantsUpdate(jid, [actorJid || senderJid], 'remove');
+                logger.info({ jid, sender: String(actorJid || senderJid).slice(0, 40) }, 'antilink sender removed');
+              } catch (e) {
+                logger.warn({ jid, sender: String(actorJid || senderJid).slice(0, 40), err: e.message }, 'antilink sender removal failed');
+              }
+            }
           }
           return;
         }
@@ -1446,7 +1454,7 @@ if (/^(self[- ]?fix|fix yourself|health check)$/i.test(rawText) && perms.isOwner
       // Unaddressed messages must not enter the command/AI path.
       // Owner control commands remain available without a tag because they are
       // explicit privileged commands, not conversational replies.
-      const ownerControlCommand = /^(?:private|public|open|unlock|lockdown|owner[- ]only|group[- ]only|groups[- ]only|dm[- ]only|dms[- ]only|private[- ]chat[- ]only|all[- ]chats|scope[- ]all|all|maintenance(?:\s+(?:on|off))?|ignore(?:\s+(?:this\s+)?(?:chat|here))?|mute(?:\s+(?:this\s+)?(?:chat|here))?|silence(?:\s+(?:this\s+)?(?:chat|here))?|listen(?:\s+(?:to\s+)?(?:this\s+)?(?:chat|here))?|unignore(?:\s+(?:this\s+)?(?:chat|here))?|unsilence(?:\s+(?:this\s+)?(?:chat|here))?|clear\s+ignored(?:\s+chats)?|owner\s+status|bot\s+status|autostatus(?:\s+view)?(?:\s+(?:on|off|enable|disable|status))?|autotyping(?:\s+(?:on|off|enable|disable|status))?|mode(?:\s+(?:public|private))?)$/i;
+      const ownerControlCommand = /^(?:private|public|open|unlock|lockdown|owner[- ]only|group[- ]only|groups[- ]only|dm[- ]only|dms[- ]only|private[- ]chat[- ]only|all[- ]chats|scope[- ]all|all|maintenance(?:\s+(?:on|off))?|ignore(?:\s+(?:this\s+)?(?:chat|here))?|mute(?:\s+(?:this\s+)?(?:chat|here))?|silence(?:\s+(?:this\s+)?(?:chat|here))?|listen(?:\s+(?:to\s+)?(?:this\s+)?(?:chat|here))?|unignore(?:\s+(?:this\s+)?(?:chat|here))?|unsilence(?:\s+(?:this\s+)?(?:chat|here))?|clear\s+ignored(?:\s+chats)?|owner\s+status|bot\s+status|autostatus(?:\s+view)?(?:\s+(?:on|off|enable|disable|status))?|autotyping(?:\s+(?:on|off|enable|disable|status))?|autoread(?:\s+(?:on|off|enable|disable|status))?|block(?:\s+[\s\S]+)?|unblock(?:\s+[\s\S]+)?|blocklist|mode(?:\s+(?:public|private))?)$/i;
       const addressedNow = isAddressed || (senderIsElevated && ownerControlCommand.test(t))
         || (senderIsOwner && /^restart$/i.test(t));
       if (addressedNow) {
@@ -1537,12 +1545,13 @@ if (/^(self[- ]?fix|fix yourself|health check)$/i.test(rawText) && perms.isOwner
           }
           return sent;
         }
-        const autoStatusCommand = /^(autostatus(?:\s+view)?|autotyping)(?:\s+(on|off|enable|disable|status))?$/i.exec(t);
-          if (autoStatusCommand) {
+        const autoStatusCommand = /^(autostatus(?:\s+view)?|autotyping|autoread)(?:\s+(on|off|enable|disable|status))?$/i.exec(t);
+        if (autoStatusCommand) {
           if (!perms.isOwner(actorJid) && !perms.isOwner(senderJid)) return sendText(jid, messageLayout.accessDenied('owner'));
-          const feature = autoStatusCommand[1].toLowerCase().startsWith('autostatus')
+          const commandName = autoStatusCommand[1].toLowerCase();
+          const feature = commandName.startsWith('autostatus')
             ? 'statusView'
-            : 'typing';
+            : commandName === 'autoread' ? 'autoRead' : 'typing';
           const action = (autoStatusCommand[2] || 'status').toLowerCase();
           const enabled = action === 'on' || action === 'enable'
             ? true
@@ -1551,11 +1560,13 @@ if (/^(self[- ]?fix|fix yourself|health check)$/i.test(rawText) && perms.isOwner
               : null;
           if (enabled !== null) {
             if (feature === 'statusView') autoPresence.setStatusViewEnabled(enabled);
+            else if (feature === 'autoRead') autoPresence.setAutoReadEnabled(enabled);
             else autoPresence.setTypingEnabled(enabled);
           }
           const current = autoPresence.getSettings();
-          const label = feature === 'statusView' ? 'Auto status view' : 'Auto typing';
-          return sendText(jid, `✅ ${label} is ${current[feature] ? 'ON' : 'OFF'}.\nUse *${feature === 'statusView' ? 'autostatus view' : 'autotyping'} on/off* to change it.`);
+          const label = feature === 'statusView' ? 'Auto status view' : feature === 'autoRead' ? 'Auto read' : 'Auto typing';
+          const command = feature === 'statusView' ? 'autostatus view' : feature === 'autoRead' ? 'autoread' : 'autotyping';
+          return sendText(jid, `✅ ${label} is ${current[feature] ? 'ON' : 'OFF'}.\nUse *${command} on/off* to change it.`);
         }
         // Owner-only sub-agent status/list. Shows the worker roster and configured backends
         // without exposing API keys.
@@ -1679,7 +1690,7 @@ if (/^(self[- ]?fix|fix yourself|health check)$/i.test(rawText) && perms.isOwner
         const customResponse = customCommands.match(t);
         if (customResponse !== null) return sendText(jid, customResponse);
         // fast obsidian command (admin-gated ones lazily fetch meta only when needed)
-        const obsRes = await obsidian.route(sock, jid, senderJid, t, resolvedMentions);
+        const obsRes = await obsidian.route(sock, jid, senderJid, t, resolvedMentions, quotedParticipant);
         if (obsRes.handled) {
           if (obsRes.text === null) return undefined;
           return sendText(jid, obsRes.text);
@@ -2282,7 +2293,7 @@ if (/^(self[- ]?fix|fix yourself|health check)$/i.test(rawText) && perms.isOwner
       }
 
       // --- 3.6 OBSIDIAN commands: owner tools, group control, fun, utils. ---
-      const obsRes = await obsidian.route(sock, jid, senderJid, cleanText, resolvedMentions);
+      const obsRes = await obsidian.route(sock, jid, senderJid, cleanText, resolvedMentions, quotedParticipant);
       if (obsRes.handled) {
         if (obsRes.text === null) return; // command produced no visible reply (e.g. leave/mass)
         return sendCommandText(jid, obsRes.text);

@@ -37,6 +37,31 @@ const messageTracker = require('./features').messageTracker;
 const { starboard } = require('./features').optionalFeatures;
 const autoPresence = require('./features').autoPresence;
 
+function hasTextContent(message) {
+  let content = message;
+  for (let depth = 0; content && depth < 8; depth += 1) {
+    if (
+      typeof content.conversation === 'string'
+      || typeof content.extendedTextMessage?.text === 'string'
+      || ['imageMessage', 'videoMessage', 'documentMessage'].some(
+        (type) => typeof content[type]?.caption === 'string',
+      )
+      || typeof content.buttonsResponseMessage?.selectedDisplayText === 'string'
+      || typeof content.listResponseMessage?.title === 'string'
+      || typeof content.templateButtonReplyMessage?.selectedDisplayText === 'string'
+    ) return true;
+
+    content = content.ephemeralMessage?.message
+      || content.viewOnceMessage?.message
+      || content.viewOnceMessageV2?.message
+      || content.viewOnceMessageV2Extension?.message
+      || content.documentWithCaptionMessage?.message
+      || content.editedMessage?.message
+      || content.deviceSentMessage?.message;
+  }
+  return false;
+}
+
 /** Best-effort profile picture fetch — returns a URL or null (many users restrict this). */
 async function getProfilePic(sock, jid) {
   try {
@@ -194,6 +219,24 @@ async function main() {
       if (type !== 'notify') return;
       for (const msg of messages) {
         try {
+          if (
+            msg.key?.id
+            && !msg.key?.fromMe
+            && msg.key?.remoteJid !== 'status@broadcast'
+            && autoPresence.isAutoReadEnabled()
+            && hasTextContent(msg.message)
+          ) {
+            if (typeof sock.readMessages === 'function') {
+              try {
+                await sock.readMessages([msg.key]);
+              } catch (e) {
+                logger.warn({ err: e.message, id: msg.key.id }, 'automatic read receipt failed');
+              }
+            } else if (!sock.__nickAutoReadUnsupportedWarned) {
+              sock.__nickAutoReadUnsupportedWarned = true;
+              logger.warn('auto-read is enabled, but this WhatsApp client does not support readMessages');
+            }
+          }
           if (msg.key?.remoteJid === 'status@broadcast' && !msg.key.fromMe && autoPresence.isStatusViewEnabled()) {
             if (typeof sock.readMessages !== 'function') {
               logger.warn('auto status view is enabled, but this WhatsApp client does not support readMessages');

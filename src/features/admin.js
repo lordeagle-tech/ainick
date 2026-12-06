@@ -283,8 +283,8 @@ const { containsLink, containsGroupInviteLink } = require('../utils/helpers');
 const settings = new Collection('group_settings', {});
 
 const DEFAULTS = {
-  antilink: false, // delete any external link from non-admins
-  antilinkKick: false, // if true, also immediately kick the sender (skips the warning system) — antilink must be on too
+  antilink: true, // delete any external link from non-admins
+  antilinkKick: true, // immediately kick non-admin senders; requires antilink to be on
   antigrouplink: true, // delete WhatsApp group-invite links from non-admins (on by default)
   antitag: false, // block mass @mentions (tag-spam) from non-admins
   antitagadmin: false, // delete messages from non-admins that mention group admins

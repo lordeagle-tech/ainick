@@ -20,7 +20,7 @@ function command(label) {
 
 const menuCommands = [
   'owner menu', 'owner help', 'owner commands', 'owner status', 'model', 'private', 'public', 'owner daemon', 'owner groups',
-  'restart', 'addowner', 'addsudo', 'addadmin', 'roles', 'setpp', 'vps service',
+  'restart', 'addowner', 'addsudo', 'addadmin', 'roles', 'block', 'unblock', 'blocklist', 'setpp', 'vps service',
 ];
 
 function ownerMenu() {
@@ -35,6 +35,8 @@ function ownerMenu() {
     `• \`${command('addowner @member')}\` — add an owner (mention/reply or phone number)`,
     `• \`${command('addsudo @member')}\` / \`${command('addadmin @member')}\` — grant scoped bot roles`,
     `• \`${command('roles')}\` — list bot roles`,
+    `• \`${command('block @member')}\` / \`${command('unblock @member')}\` — block or unblock a mentioned or replied-to contact`,
+    `• \`${command('blocklist')}\` — view blocked contacts`,
     '• `setprefix !` — set a prefix for these plug-in commands; `setprefix off` clears it (always works without a prefix)',
     `• Send or reply to an image with \`${command('setpp')}\` — set Nick’s WhatsApp profile photo`,
     `• \`${command('vps service <action> unit.service')}\` — action is status/start/stop/restart; allowlisted units only`,

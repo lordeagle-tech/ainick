@@ -906,9 +906,11 @@ const COMMANDS = [
   {
     re: /^(?:aza|donate|support|thanks|accolade|bank|account)\b/i,
     fn: async (args, ctx) => {
-      const name = process.env.DONATE_NAME || 'Akewushola Abdulbakri Temitope';
-      const bank = process.env.DONATE_BANK || 'Opay';
-      const account = process.env.DONATE_ACCOUNT || '8148804813';
+      const name = String(process.env.DONATE_NAME || '').trim();
+      const bank = String(process.env.DONATE_BANK || '').trim();
+      const account = String(process.env.DONATE_ACCOUNT || '').trim();
+      if (!name || !bank || !account) return 'Donation details are not configured right now.';
+
       const caption =
         `🙏 *Support Our Project*\n\n` +
         `👤 *Name:* ${name}\n` +
@@ -1017,17 +1019,27 @@ const COMMANDS = [
 
   // ---------- owner tools ----------
   {
-    re: /^block\s+(\d+@\S+)/i, owner: true,
+    re: /^(block|unblock)(?:\s+([\s\S]+))?$/i, owner: true,
     fn: async (args, ctx) => {
-      await ctx.sock.updateBlockStatus(args[1], 'block');
-      return `🚫 Blocked ${args[1]}.`;
-    },
-  },
-  {
-    re: /^unblock\s+(\d+@\S+)/i, owner: true,
-    fn: async (args, ctx) => {
-      await ctx.sock.updateBlockStatus(args[1], 'unblock');
-      return `✅ Unblocked ${args[1]}.`;
+      const action = args[1].toLowerCase();
+      const mentions = [...new Set((ctx.mentions || []).filter(Boolean).map(String))];
+      if (mentions.length > 1) return `❌ Mention only one person to ${action}.`;
+      const rawTarget = mentions[0] || ctx.quotedParticipant || String(args[2] || '').trim();
+      if (!rawTarget) return `Usage: \`${action} @member\` or \`${action} <country-code phone number>\`.`;
+      if (/@lid$/i.test(rawTarget)) {
+        return '❌ I could not resolve that WhatsApp LID. Mention them again or provide their country-code phone number.';
+      }
+
+      const targetNum = numFromJid(rawTarget).replace(/\D/g, '');
+      if (!/^\d{7,15}$/.test(targetNum)) {
+        return `❌ Provide one valid country-code phone number, mention, or reply target for \`${action}\`.`;
+      }
+      try {
+        await ctx.sock.updateBlockStatus(`${targetNum}@s.whatsapp.net`, action);
+        return action === 'block' ? `🚫 Blocked ${targetNum}.` : `✅ Unblocked ${targetNum}.`;
+      } catch (e) {
+        return `❌ Could not ${action} ${targetNum}: ${e.message}`;
+      }
     },
   },
   {
@@ -1235,26 +1247,6 @@ const COMMANDS = [
         await ctx.sock.sendMessage(`${targetNum}@s.whatsapp.net`, { text: require('../utils/chatFont').apply(`${targetNum}@s.whatsapp.net`, msg) });
         return `📨 DM sent to ${targetNum}.`;
       } catch (e) { return `❌ Could not DM ${targetNum}: ${e.message}`; }
-    },
-  },
-  {
-    re: /^block\s+@?(\d+)/i, owner: true,
-    fn: async (args, ctx) => {
-      const targetNum = args[1].replace(/\D/g, '');
-      try {
-        await ctx.sock.updateBlockStatus(`${targetNum}@s.whatsapp.net`, 'block');
-        return `🚫 Blocked ${targetNum}.`;
-      } catch (e) { return `❌ Could not block: ${e.message}`; }
-    },
-  },
-  {
-    re: /^unblock\s+@?(\d+)/i, owner: true,
-    fn: async (args, ctx) => {
-      const targetNum = args[1].replace(/\D/g, '');
-      try {
-        await ctx.sock.updateBlockStatus(`${targetNum}@s.whatsapp.net`, 'unblock');
-        return `✅ Unblocked ${targetNum}.`;
-      } catch (e) { return `❌ Could not unblock: ${e.message}`; }
     },
   },
   {
@@ -2347,7 +2339,7 @@ function checkTrigger(chatId, text) {
 }
 
 // ---------- main route ----------
-async function route(sock, jid, senderJid, text, mentions = []) {
+async function route(sock, jid, senderJid, text, mentions = [], quotedParticipant = null) {
   const t = (text || '').trim();
 
   // remember-trigger auto-replies (anyone can trigger, admin sets)
@@ -2363,7 +2355,7 @@ async function route(sock, jid, senderJid, text, mentions = []) {
       const isAdmin = roles.isSudo(senderJid) || (isGroupJid(jid) && await ctxGroupAdmin(sock, jid, senderJid));
       if (!isAdmin) return { handled: true, text: messageLayout.accessDenied('admin') };
     }
-    const ctx = { sock, chatId: jid, senderJid, mentions, isGroup: String(jid).endsWith('@g.us') };
+    const ctx = { sock, chatId: jid, senderJid, mentions, quotedParticipant, isGroup: String(jid).endsWith('@g.us') };
     const res = await cmd.fn(args, ctx);
     if (res === null) return { handled: true, text: null };
     return { handled: true, text: res };
