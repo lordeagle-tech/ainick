@@ -4,7 +4,7 @@ const {
   useMultiFileAuthState,
   DisconnectReason,
   Browsers,
-  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
 } = baileys;
 const makeCacheableSignalKeyStore = baileys.makeCacheableSignalKeyStore || ((keys) => keys);
 const path = require('path');
@@ -186,18 +186,29 @@ async function requestPairing(sock) {
 async function resolveVersion() {
   if (cachedVersion) return cachedVersion;
   try {
-    if (typeof fetchLatestBaileysVersion === 'function') {
-      const latest = await fetchLatestBaileysVersion();
-      if (latest?.version) {
-        cachedVersion = latest.version;
-        logger.info({ version: cachedVersion, isLatest: latest.isLatest }, 'using WA web version');
-        return cachedVersion;
-      }
+    if (typeof fetchLatestWaWebVersion !== 'function') {
+      throw new Error('Installed Baileys package does not provide fetchLatestWaWebVersion');
     }
+
+    const latest = await fetchLatestWaWebVersion();
+    const version = latest?.version;
+    if (
+      latest?.isLatest !== true
+      || !Array.isArray(version)
+      || version.length !== 3
+      || !version.every((part) => Number.isInteger(part) && part > 0)
+    ) {
+      const reason = latest?.error?.message || 'WhatsApp Web did not return a current version';
+      throw new Error(reason);
+    }
+
+    cachedVersion = version;
+    logger.info({ version: cachedVersion }, 'using latest WhatsApp Web version');
+    return cachedVersion;
   } catch (e) {
-    logger.warn({ err: e.message }, 'failed to fetch latest WA web version; letting Baileys resolve');
+    logger.error({ err: e.message }, 'could not fetch latest WhatsApp Web version; refusing to connect with bundled fallback');
+    throw new Error(`Could not determine the latest WhatsApp Web version: ${e.message}`, { cause: e });
   }
-  return undefined;
 }
 
 async function connect(onSocket) {
