@@ -219,16 +219,36 @@ async function main() {
       if (type !== 'notify') return;
       for (const msg of messages) {
         try {
-          if (
-            msg.key?.id
+          // Auto-read ALL chats: DMs and groups. No DM/group gate here.
+          // Exclude only status, newsletters, and protocol-ish messages
+          // (reactions / poll updates are not messages to mark read).
+          const remoteJid = String(msg.key?.remoteJid || '');
+          const isRealMessage = msg.key?.id
             && !msg.key?.fromMe
-            && msg.key?.remoteJid !== 'status@broadcast'
-            && autoPresence.isAutoReadEnabled()
-            && hasTextContent(msg.message)
-          ) {
-            if (typeof sock.readMessages === 'function') {
+            && remoteJid !== 'status@broadcast'
+            && !remoteJid.endsWith('@newsletter')
+            && !msg.message?.protocolMessage
+            && !msg.message?.reactionMessage
+            && !msg.message?.pollUpdateMessage;
+          if (isRealMessage && autoPresence.isAutoReadEnabled()) {
+            // Group key shape: Baileys needs participant = the message author.
+            // key.participant is already normalised; fall back to
+            // participantPn/participantAlt only if it is missing.
+            const participant = msg.key.participant
+              || msg.key.participantPn || msg.key.participantAlt || undefined;
+            const key = { ...msg.key, participant };
+            if (typeof sock.sendReceipt === 'function') {
               try {
-                await sock.readMessages([msg.key]);
+                // Force type 'read': Baileys' readMessages() downgrades to
+                // 'read-self' when the bot phone's read receipts are off,
+                // which the sender never sees.
+                await sock.sendReceipt(remoteJid, participant, [msg.key.id], 'read');
+              } catch (e) {
+                logger.warn({ err: e.message, id: msg.key.id, jid: remoteJid }, 'automatic read receipt failed');
+              }
+            } else if (typeof sock.readMessages === 'function') {
+              try {
+                await sock.readMessages([key]);
               } catch (e) {
                 logger.warn({ err: e.message, id: msg.key.id }, 'automatic read receipt failed');
               }

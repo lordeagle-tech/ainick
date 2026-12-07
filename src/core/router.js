@@ -1566,7 +1566,8 @@ if (/^(self[- ]?fix|fix yourself|health check)$/i.test(rawText) && perms.isOwner
           const current = autoPresence.getSettings();
           const label = feature === 'statusView' ? 'Auto status view' : feature === 'autoRead' ? 'Auto read' : 'Auto typing';
           const command = feature === 'statusView' ? 'autostatus view' : feature === 'autoRead' ? 'autoread' : 'autotyping';
-          return sendText(jid, `✅ ${label} is ${current[feature] ? 'ON' : 'OFF'}.\nUse *${command} on/off* to change it.`);
+          const scopeNote = feature === 'autoRead' ? ' (all chats — DMs and groups)' : '';
+          return sendText(jid, `✅ ${label} is ${current[feature] ? 'ON' : 'OFF'}${scopeNote}.\nUse *${command} on/off* to change it.`);
         }
         // Owner-only sub-agent status/list. Shows the worker roster and configured backends
         // without exposing API keys.
