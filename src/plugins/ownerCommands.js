@@ -27,19 +27,19 @@ function ownerMenu() {
   const allowlist = String(process.env.VPS_ALLOWED_SERVICES || '').split(',').map((x) => x.trim()).filter(Boolean);
   const lines = [
     '*Nick AI · Owner commands*',
-    `• \`${command('owner status')}\` — runtime, access mode and active model`,
-    `• \`${command('model')}\` — view/switch the AI provider`,
-    `• \`${command('private')}\` / \`${command('public')}\` — change bot access mode`,
-    `• \`${command('owner daemon on|off|status')}\` / \`${command('owner groups on|off|status')}\` — control response modes`,
-    `• \`${command('restart')}\` — restart through the VPS supervisor`,
-    `• \`${command('addowner @member')}\` — add an owner (mention/reply or phone number)`,
-    `• \`${command('addsudo @member')}\` / \`${command('addadmin @member')}\` — grant scoped bot roles`,
-    `• \`${command('roles')}\` — list bot roles`,
-    `• \`${command('block @member')}\` / \`${command('unblock @member')}\` — block or unblock a mentioned or replied-to contact`,
-    `• \`${command('blocklist')}\` — view blocked contacts`,
-    '• `setprefix !` — set a prefix for these plug-in commands; `setprefix off` clears it (always works without a prefix)',
-    `• Send or reply to an image with \`${command('setpp')}\` — set Nick’s WhatsApp profile photo`,
-    `• \`${command('vps service <action> unit.service')}\` — action is status/start/stop/restart; allowlisted units only`,
+    `• \`${command('owner status')}\``,
+    `• \`${command('model')}\``,
+    `• \`${command('private')}\` / \`${command('public')}\``,
+    `• \`${command('owner daemon on|off|status')}\` / \`${command('owner groups on|off|status')}\``,
+    `• \`${command('restart')}\``,
+    `• \`${command('addowner @member')}\``,
+    `• \`${command('addsudo @member')}\` / \`${command('addadmin @member')}\``,
+    `• \`${command('roles')}\``,
+    `• \`${command('block @member')}\` / \`${command('unblock @member')}\``,
+    `• \`${command('blocklist')}\``,
+    '• `setprefix !` / `setprefix off`',
+    `• \`${command('setpp')}\``,
+    `• \`${command('vps service <action> unit.service')}\``,
   ];
   if (!allowlist.length) lines.push('  VPS service control is currently disabled: `VPS_ALLOWED_SERVICES` is empty.');
   else lines.push(`  Allowlisted units: ${allowlist.join(', ')}`);

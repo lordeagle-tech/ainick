@@ -135,8 +135,8 @@ async function handleTts(ctx, tail) {
   if (!tail) {
     return { handled: true, text: [
       '╭─〘 *🔊 TEXT TO SPEECH* 〙',
-      '┃❍ `tts <text>` — speak text as a voice note',
-      '┃❍ `tts en|hello` / `tts sw|habari` — choose a voice',
+      '┃❍ `tts <text>`',
+      '┃❍ `tts en|hello` / `tts sw|habari`',
       '╰──────────⊷',
     ].join('\n') };
   }

@@ -325,8 +325,8 @@ async function portCommand(raw) {
     return { handled: true, text: [
       '*🔌 Port Check*',
       'Usage: `portscan <host> [port]`',
-      '• `portscan 1.1.1.1 443` — check one port',
-      `• \`portscan example.com\` — check ${COMMON_PORTS.length} common ports`,
+      '• `portscan 1.1.1.1 443`',
+      '• `portscan example.com`',
     ].join('\n') };
   }
   let specificPort = null;
@@ -418,13 +418,13 @@ function netMenu() {
     '╭─〘 *🌐 NETWORK TOOLS* 〙',
     '┃',
     '┃ 🌍 *Public:*',
-    '┃   • `fetch <url>` — status, headers, text/JSON or file',
+    '┃   • `fetch <url>`',
     '┃     aliases: `get`, `curl`',
     '┃',
     '┃ 🔒 *Owner only:*',
-    '┃   • `dns <domain>` — A/AAAA/MX/NS/TXT/CNAME/SOA records',
-    '┃   • `portscan <host> [port]` — TCP port check',
-    '┃   • `netping <host>` — HTTP status & latency (3 tries)',
+    '┃   • `dns <domain>`',
+    '┃   • `portscan <host> [port]`',
+    '┃   • `netping <host>`',
     '┃     aliases: `nslookup`, `portcheck`, `httpcheck`',
     '┃',
     '┃ _Public fetch blocks local/private addresses._',

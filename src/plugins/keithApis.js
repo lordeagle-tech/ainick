@@ -136,10 +136,10 @@ async function handle(ctx, text) {
   if (/^(?:keith\s+api|keithapi)$/i.test(text)) {
     return [
       '*Keith API commands*',
-      '• `movie <title>` — movie details',
-      '• `news [search terms]` — Kenyan headlines',
-      '• `football news` — football headlines',
-      '• `ytsearch <query>` — YouTube search',
+      '• `movie <title>`',
+      '• `news [search terms]`',
+      '• `football news`',
+      '• `ytsearch <query>`',
       '• `bible <query>` / `biblesearch <query>` / `random verse`',
       '• `translate <language-code> <text>`',
       '• `shorten <http(s) URL>` / `fancy <text>`',
