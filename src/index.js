@@ -219,10 +219,14 @@ async function main() {
       if (type !== 'notify') return;
       for (const msg of messages) {
         try {
+          // Auto-read is DM-only: group messages (@g.us) must not be marked
+          // read. DMs arrive as @s.whatsapp.net (phone) or @lid (LID).
+          const remoteJid = String(msg.key?.remoteJid || '');
+          const isDm = remoteJid.endsWith('@s.whatsapp.net') || remoteJid.endsWith('@lid');
           if (
             msg.key?.id
             && !msg.key?.fromMe
-            && msg.key?.remoteJid !== 'status@broadcast'
+            && isDm
             && autoPresence.isAutoReadEnabled()
             && hasTextContent(msg.message)
           ) {
