@@ -328,17 +328,17 @@ async function handleStickerBattle(ctx, tail) {
 function helpMore() {
   return [
     '*More commands*',
-    '• `github` / `gitrepos` / `gitissues` — GitHub tools (owner)',
-    '• `gitclone owner/repo` — clone a public GitHub repo (everyone)',
-    '• `vpsinfo` / `botdiag` — server and bot diagnostics',
-    '• `get command <name>` / `get plugin <file>` — source (owner)',
-    '• `files` / `filemenu` — owner file tools',
-    '• `check link <url>` / `preview <url>` — link safety and preview',
-    '• `digest now` — group activity summary',
-    '• `remember ...` / `recall` / `forget fact <n>` — owner facts',
+    '• `github` / `gitrepos` / `gitissues`',
+    '• `gitclone owner/repo`',
+    '• `vpsinfo` / `botdiag`',
+    '• `get command <name>` / `get plugin <file>`',
+    '• `files` / `filemenu`',
+    '• `check link <url>` / `preview <url>`',
+    '• `digest now`',
+    '• `remember ...` / `recall` / `forget fact <n>`',
     '• `memory backup` / `memory backups` / `memory restore <id>`',
-    '• `test call <message>` — owner dry-run of the call gate',
-    '• `ocr` — reply to an image to extract visible text',
+    '• `test call <message>`',
+    '• `ocr`',
     '• `quote` / `roast <name>` / `hype <name>`',
   ].join('\n');
 }
