@@ -41,6 +41,27 @@ let pairingCodeIssuedAt = 0;
 let lastPairingCode = null;
 /** Cached WA web version — fetched once per process to avoid repeated lookups. */
 let cachedVersion = null;
+/** Set while the process is shutting down — suppress reconnect timers. */
+let shuttingDown = false;
+
+function closeActiveSocket() {
+  const sock = activeSocket;
+  activeSocket = null;
+  if (!sock) return Promise.resolve();
+  try {
+    if (sock.__keepAliveTimer) { clearInterval(sock.__keepAliveTimer); sock.__keepAliveTimer = null; }
+    if (sock.__pingTimer) { clearInterval(sock.__pingTimer); sock.__pingTimer = null; }
+  } catch {}
+  try {
+    const r = typeof sock.end === 'function' ? sock.end() : null;
+    return Promise.resolve(r).catch(() => {});
+  } catch { return Promise.resolve(); }
+}
+
+function beginShutdown() {
+  shuttingDown = true;
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+}
 
 const PING_INTERVAL_MS = Number(process.env.WS_PING_INTERVAL_MS || 45000);
 const PING_TIMEOUT_MS = Number(process.env.WS_PING_TIMEOUT_MS || 25000);
@@ -50,7 +71,9 @@ const PAIRING_GRACE_MS = Number(process.env.PAIRING_GRACE_MS || 180000);
 const PAIRING_CONNECT_TIMEOUT_MS = Number(process.env.PAIRING_CONNECT_TIMEOUT_MS || 120000);
 
 function sessionsDir() {
-  return path.join(process.cwd(), 'sessions');
+  // Repo-relative, not cwd-relative: PM2 may be started from any directory,
+  // and a wrong cwd used to create a fresh empty sessions/ and lose the real one.
+  return path.join(__dirname, '..', '..', 'sessions');
 }
 
 function normalizedPhoneNumber(value) {
@@ -68,7 +91,13 @@ async function ensurePairingNumber(creds) {
   }
 
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
-    throw new Error('WhatsApp pairing requires an interactive terminal. Start the bot in a terminal to enter the phone number and receive a pairing code.');
+    // Under PM2 / supervisor there is no terminal, so prompting is impossible.
+    // Do not exit fatally here: src/index.js retries connect() with backoff,
+    // so the bot stays alive and can connect once WHATSAPP_PAIRING_NUMBER is
+    // set in .env / the PM2 env, or the session is restored.
+    const err = new Error('WhatsApp pairing number is not set (WHATSAPP_PAIRING_NUMBER) and there is no interactive terminal under PM2. Set WHATSAPP_PAIRING_NUMBER in .env or the PM2 env, or run the bot once in a terminal to pair.');
+    err.code = 'PAIRING_NUMBER_REQUIRED';
+    throw err;
   }
 
   const prompt = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -101,22 +130,16 @@ function archiveDeadSession(reason) {
     const files = fs.readdirSync(dir).filter((f) => f !== '.' && f !== '..');
     if (!files.length) return false;
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const bak = path.join(process.cwd(), `sessions_dead_${stamp}`);
+    const bak = path.join(path.dirname(dir), `sessions_dead_${stamp}`);
     fs.renameSync(dir, bak);
     fs.mkdirSync(dir, { recursive: true });
     logger.warn({ reason, bak }, 'Archived dead WhatsApp session — next start will pair fresh');
     return true;
   } catch (e) {
-    try {
-      for (const f of fs.readdirSync(dir)) {
-        try { fs.rmSync(path.join(dir, f), { recursive: true, force: true }); } catch {}
-      }
-      logger.warn({ reason, err: e.message }, 'Cleared sessions/ contents for re-pair');
-      return true;
-    } catch (e2) {
-      logger.error({ err: e2.message }, 'Could not clear sessions');
-      return false;
-    }
+    // Never delete the session as a fallback: a failed rename must not
+    // destroy creds that a retry could still use.
+    logger.error({ reason, err: e.message }, 'Could not archive dead session — keeping sessions/ intact');
+    return false;
   }
 }
 
@@ -192,26 +215,30 @@ async function resolveVersion() {
 
     const latest = await fetchLatestWaWebVersion();
     const version = latest?.version;
-    if (
-      latest?.isLatest !== true
-      || !Array.isArray(version)
-      || version.length !== 3
-      || !version.every((part) => Number.isInteger(part) && part > 0)
-    ) {
-      const reason = latest?.error?.message || 'WhatsApp Web did not return a current version';
-      throw new Error(reason);
+    const valid = Array.isArray(version)
+      && version.length === 3
+      && version.every((part) => Number.isInteger(part) && part > 0);
+    if (!valid) {
+      throw new Error(latest?.error?.message || 'WhatsApp Web did not return a current version');
+    }
+    if (latest?.isLatest !== true) {
+      logger.warn({ version }, 'WhatsApp Web version is not flagged latest — using the returned version instead of refusing to connect');
     }
 
     cachedVersion = version;
-    logger.info({ version: cachedVersion }, 'using latest WhatsApp Web version');
+    logger.info({ version: cachedVersion }, 'using WhatsApp Web version');
     return cachedVersion;
   } catch (e) {
-    logger.error({ err: e.message }, 'could not fetch latest WhatsApp Web version; refusing to connect with bundled fallback');
-    throw new Error(`Could not determine the latest WhatsApp Web version: ${e.message}`, { cause: e });
+    // A transient version-endpoint failure must not kill a registered
+    // session on restart. Fall back to the Baileys bundled version
+    // (makeWASocket with no version) and retry on the next reconnect.
+    logger.warn({ err: e.message }, 'could not fetch latest WhatsApp Web version; continuing with bundled fallback');
+    return null;
   }
 }
 
 async function connect(onSocket) {
+  if (shuttingDown) return activeSocket;
   if (activeSocket && activeSocket.ws?.readyState === 1) return activeSocket;
   if (connectInProgress) return activeSocket;
   connectInProgress = true;
@@ -220,6 +247,7 @@ async function connect(onSocket) {
     const dir = sessionsDir();
     fs.mkdirSync(dir, { recursive: true });
     const { state, saveCreds } = await useMultiFileAuthState(dir);
+    logger.info({ sessionsDir: dir, registered: !!state.creds?.registered, cwd: process.cwd() }, 'WhatsApp session loaded');
     await ensurePairingNumber(state.creds);
 
     const baileysLogger = pino({ level: process.env.BAILEYS_LOG_LEVEL || 'silent' });
@@ -342,6 +370,7 @@ async function connect(onSocket) {
           }, PING_INTERVAL_MS);
         } catch {}
       } else if (connection === 'close') {
+        if (shuttingDown) return;
         if (activeSocket && activeSocket !== sock) return;
         activeSocket = null;
         try {
@@ -353,9 +382,10 @@ async function connect(onSocket) {
           ?? lastDisconnect?.error?.output?.payload?.statusCode
           ?? lastDisconnect?.error?.status;
         const errMsg = lastDisconnect?.error?.message || '';
+        // Only a verified 401 / DisconnectReason.loggedOut is a real logout.
+        // Do not treat a message containing "logged out" as a logout.
         const loggedOut = statusCode === DisconnectReason.loggedOut
-          || statusCode === 401
-          || /logged out/i.test(errMsg);
+          || statusCode === 401;
         const timedOut = statusCode === DisconnectReason.timedOut
           || statusCode === 408
           || /timed out|timeout/i.test(errMsg);
@@ -385,9 +415,9 @@ async function connect(onSocket) {
         }
 
         const clearOnLogout = process.env.CLEAR_SESSION_ON_LOGOUT !== 'false';
-        if ((loggedOut || badSession) && clearOnLogout) {
-          logger.error({ statusCode, badSession }, 'WhatsApp session is dead. Clearing sessions so a NEW pairing code can be issued on next connect.');
-          archiveDeadSession(`logout_${statusCode || (badSession ? 'bad_session' : '401')}`);
+        if (loggedOut && clearOnLogout) {
+          logger.error({ statusCode }, 'WhatsApp session logged out (401). Archiving sessions so a NEW pairing code can be issued on next connect.');
+          archiveDeadSession(`logout_${statusCode || '401'}`);
           pairingRequested = false;
           pairingCodeIssuedAt = 0;
           lastPairingCode = null;
@@ -400,6 +430,9 @@ async function connect(onSocket) {
           }
           return;
         }
+
+        // 500 / badSession is transient, not a logout: keep the session and
+        // reconnect with backoff below, exactly like any other close.
 
         if (/conflict/i.test(errMsg) || statusCode === DisconnectReason.connectionReplaced) {
           logger.warn('Session conflict/replaced — wait 45s (stop other bot instances / WhatsApp Web using this number).');
@@ -463,4 +496,4 @@ function getRememberedMessages(chatId) {
   return out.sort((a, b) => Number(b?.messageTimestamp || 0) - Number(a?.messageTimestamp || 0));
 }
 
-module.exports = { connect, rememberMessage, getRememberedMessage, getRememberedMessages, archiveDeadSession };
+module.exports = { connect, rememberMessage, getRememberedMessage, getRememberedMessages, archiveDeadSession, closeActiveSocket, beginShutdown };

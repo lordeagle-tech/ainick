@@ -23,6 +23,9 @@ function start(delayOverride = null) {
   setTimeout(() => {
     if (stopping) return;
     child = spawn(process.execPath, ['src/index.js'], {
+      // Pin the child to the repo root, not PM2's cwd, so sessions/ and
+      // .env are always found in the same place.
+      cwd: __dirname,
       stdio: 'inherit',
       env: { ...process.env, NICK_AI_SUPERVISED: '1' },
     });
@@ -40,5 +43,21 @@ function start(delayOverride = null) {
     child.on('error', (err) => console.error('[Nick AI supervisor] spawn error:', err.message));
   }, delay);
 }
-for (const sig of ['SIGINT','SIGTERM']) process.on(sig, () => { stopping = true; if (child) child.kill(sig); process.exit(0); });
+for (const sig of ['SIGINT','SIGTERM']) process.on(sig, () => {
+  if (stopping) return;
+  stopping = true;
+  if (!child) { process.exit(0); return; }
+  // Wait for the child to close its WhatsApp socket and flush data
+  // (src/index.js handles SIGTERM) instead of exiting immediately and
+  // leaving a second instance running — that caused 440 conflicts.
+  let exited = false;
+  const done = () => { if (!exited) { exited = true; process.exit(0); } };
+  child.once('exit', done);
+  try { child.kill(sig); } catch {}
+  setTimeout(() => {
+    if (!exited) { try { child.kill('SIGKILL'); } catch {} }
+    // Give SIGKILL a moment, then exit regardless.
+    setTimeout(done, 1000);
+  }, 5000);
+});
 start();

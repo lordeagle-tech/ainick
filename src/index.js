@@ -19,7 +19,7 @@
 
 const config = require('./config');
 const logger = require('./logger');
-const { connect } = require('./whatsapp/connection');
+const { connect, closeActiveSocket, beginShutdown } = require('./whatsapp/connection');
 const { makeRouter } = require('./core/router');
 const groupCommands = require('./plugins/groupCommands');
 const reminders = require('./features').reminders;
@@ -73,6 +73,7 @@ async function getProfilePic(sock, jid) {
 
 const { AIClient, getActiveProvider } = require('./ai/client');
 const aiClient = new AIClient();
+let shuttingDown = false;
 
 // Runtime self-healing: on an uncaught exception, attempt a guarded syntax repair,
 // then exit so supervisor.js can restart the process cleanly.
@@ -136,7 +137,14 @@ async function main() {
     if (connected.length) logger.info({ servers: connected.map((s) => s.name) }, 'mcp: ready');
   }).catch((e) => logger.warn({ err: e.message }, 'mcp: init failed'));
 
-  await connect((sock) => {
+  // Retry connect() instead of exiting on the first failure. Under PM2 a
+  // missing pairing number or a transient version-fetch failure used to be
+  // a fatal startup error, so the supervisor/PM2 restarted the process in
+  // a loop and the bot never connected. Now it waits and retries.
+  let connectAttempt = 0;
+  while (!shuttingDown) {
+    try {
+      await connect((sock) => {
     // Capture every message key returned by Baileys. This is what makes
     // "delete all my messages" reliable across text/media/tool/game sends,
     // instead of only tracking the router's text helper.
@@ -329,17 +337,34 @@ async function main() {
       }
     });
   });
+      break;
+    } catch (e) {
+      connectAttempt += 1;
+      const delayMs = Math.min(120000, 30000 * connectAttempt);
+      logger.error({ err: e.message, attempt: connectAttempt, retryInMs: delayMs }, 'connect failed — retrying instead of exiting (set WHATSAPP_PAIRING_NUMBER if pairing is required under PM2)');
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
 }
 
 main().catch((e) => {
   logger.error({ err: e.message, stack: e.stack }, 'fatal startup error');
-  process.exit(1);
+  if (!shuttingDown) process.exit(1);
 });
 
 for (const sig of ['SIGINT', 'SIGTERM']) {
-  process.on(sig, () => {
-    logger.info(`Received ${sig}, flushing data and exiting...`);
-    flushAllSync();
+  process.on(sig, async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger.info(`Received ${sig}, closing WhatsApp, flushing data and exiting...`);
+    try {
+      beginShutdown();
+      await Promise.race([
+        closeActiveSocket(),
+        new Promise((r) => setTimeout(r, 5000)),
+      ]);
+    } catch {}
+    try { flushAllSync(); } catch {}
     process.exit(0);
   });
 }

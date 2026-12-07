@@ -1,5 +1,9 @@
+const _fs = require('fs');
+const _path = require('path');
 try {
-  require('dotenv').config();
+  // Load .env from the repo root, not the process cwd — PM2 may be started
+  // from any directory, and a wrong cwd used to silently skip .env.
+  require('dotenv').config({ path: _path.join(__dirname, '..', '.env') });
 } catch (err) {
   // Keep startup resilient if npm install was interrupted. Pterodactyl will
   // install dotenv on the next dependency pass; basic KEY=VALUE parsing lets
@@ -7,7 +11,7 @@ try {
   const fs = require('fs');
   const path = require('path');
   try {
-    const envFile = path.join(process.cwd(), '.env');
+    const envFile = path.join(__dirname, '..', '.env');
     if (fs.existsSync(envFile)) {
       for (const line of fs.readFileSync(envFile, 'utf8').split(/\r?\n/)) {
         const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
