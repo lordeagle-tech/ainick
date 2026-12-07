@@ -10,7 +10,26 @@ const settings = new Collection('auto_presence', {
 });
 
 function getSettings() {
-  return { statusView: true, typing: true, autoRead: true, ...settings.get('global', {}) };
+  // Default ON for all three: a missing, partial or corrupted stored
+  // setting must never silently turn a feature off. Only an explicit
+  // `false` in storage counts as off.
+  const stored = settings.get('global', {}) || {};
+  return {
+    statusView: stored.statusView !== false,
+    typing: stored.typing !== false,
+    autoRead: stored.autoRead !== false,
+  };
+}
+
+// Startup default: both auto-read and auto status view are ON.
+// Called once at startup so a bot that was left with either feature off
+// (or with a missing/partial stored setting) comes up with both on.
+// An owner can still turn either off at runtime with `autoread off` /
+// `autostatus view off` — a restart restores the ON default.
+function ensureDefaultsOn() {
+  const current = { ...getSettings(), statusView: true, autoRead: true };
+  settings.set('global', current);
+  return current;
 }
 
 function setEnabled(feature, enabled) {
@@ -22,6 +41,7 @@ function setEnabled(feature, enabled) {
 
 module.exports = {
   getSettings,
+  ensureDefaultsOn,
   isStatusViewEnabled: () => getSettings().statusView,
   isTypingEnabled: () => getSettings().typing,
   isAutoReadEnabled: () => getSettings().autoRead,

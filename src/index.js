@@ -98,6 +98,12 @@ selfheal.healthCheck().then(r => logger.info({ ok: r.ok, checked: r.checked, fai
 
 async function main() {
   logger.info('Nick AI starting (built by Lord Eagle)...');
+  // Default ON: auto-read and auto status view both start ON, even if a
+  // stored setting had either off. Log it so pm2 logs show the state.
+  try {
+    const presence = autoPresence.ensureDefaultsOn();
+    logger.info({ autoRead: presence.autoRead, statusView: presence.statusView }, 'auto-read and auto status view are ON by default');
+  } catch (e) { logger.warn({ err: e.message }, 'could not set auto-read / auto status view defaults'); }
   try {
     if (typeof obsidian.repairModeState === 'function') obsidian.repairModeState();
     // Heal corrupted private lock from older builds so the bot answers again
@@ -238,14 +244,25 @@ async function main() {
             }
           }
           if (msg.key?.remoteJid === 'status@broadcast' && !msg.key.fromMe && autoPresence.isStatusViewEnabled()) {
-            if (typeof sock.readMessages !== 'function') {
-              logger.warn('auto status view is enabled, but this WhatsApp client does not support readMessages');
-            } else {
+            // Force a proper 'read' receipt for the status author, same as
+            // auto-read: readMessages() downgrades to 'read-self' when the
+            // bot phone's read receipts are off, which the poster never sees.
+            const participant = msg.key.participant
+              || msg.key.participantPn || msg.key.participantAlt || undefined;
+            if (typeof sock.sendReceipt === 'function') {
+              try {
+                await sock.sendReceipt('status@broadcast', participant, [msg.key.id], 'read');
+              } catch (e) {
+                logger.warn({ err: e.message, id: msg.key.id }, 'automatic status view receipt failed');
+              }
+            } else if (typeof sock.readMessages === 'function') {
               try {
                 await sock.readMessages([msg.key]);
               } catch (e) {
                 logger.warn({ err: e.message, id: msg.key.id }, 'automatic status view receipt failed');
               }
+            } else {
+              logger.warn('auto status view is enabled, but this WhatsApp client does not support readMessages');
             }
           }
           // --- anti-delete: capture/revoke run fire-and-forget so they never delay the
