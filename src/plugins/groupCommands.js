@@ -81,7 +81,9 @@ function requireGroup(ctx, needBotAdmin = true) {
   if (!ctx.isGroup) return 'This command only works inside a WhatsApp group.';
   if (!groupControl.isGroupAdmin(ctx)) return messageLayout.accessDenied('group admin');
   if (needBotAdmin && !groupControl.isBotAdmin(ctx)) {
-    return '⚠️ Make Nick a group admin first; WhatsApp will not let me change group settings yet.';
+    // Silent: Nick is not a group admin, so the command is ignored and
+    // nothing is sent back — no "make me admin" error.
+    return groupControl.SILENT_DENIAL;
   }
   return null;
 }
@@ -180,7 +182,7 @@ async function sendMentions(ctx, name, body) {
 
 async function handleCreateGroup(ctx, commandText) {
   const denial = requireOwner(ctx);
-  if (denial) return { handled: true, text: denial };
+  if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
   const body = commandText.replace(/^(?:creategroup|newgroup|gcreate)\s*/i, '').trim();
   const participants = [...new Set((ctx.mentions || []).filter(Boolean).map(String))];
   if (!body || !participants.length) {
@@ -207,7 +209,7 @@ async function handleCreateGroup(ctx, commandText) {
 
 async function handleRequestDecision(ctx, name) {
   const denial = requireGroup(ctx, true);
-  if (denial) return { handled: true, text: denial };
+  if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
   const action = name === 'approve' ? 'approve' : 'reject';
   let pending;
   try { pending = await ctx.sock.groupRequestParticipantsList(ctx.chatId); }
@@ -240,7 +242,7 @@ async function handleBulkKick(ctx, name, tail) {
   const ownerOnly = ['kickall', 'kickinactive', 'purgeinactive', 'removeinactive'].includes(name);
   if (ownerOnly && !isOwner(ctx)) return { handled: true, text: messageLayout.accessDenied('owner') };
   const denial = requireGroup(ctx, true);
-  if (denial) return { handled: true, text: denial };
+  if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
   const meta = await metadata(ctx);
   const args = tail.trim().split(/\s+/).filter(Boolean);
   const days = Math.max(1, Math.min(365, Number(args[0]) || 30));
@@ -275,7 +277,7 @@ async function handleBulkKick(ctx, name, tail) {
 async function handleKickAll(ctx) {
   if (!isOwner(ctx)) return { handled: true, text: messageLayout.accessDenied('owner') };
   const denial = requireGroup(ctx, true);
-  if (denial) return { handled: true, text: denial };
+  if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
 
   let meta;
   try {
@@ -383,7 +385,7 @@ async function route(ctx, input) {
   if (['creategroup', 'newgroup', 'gcreate'].includes(name)) return handleCreateGroup(ctx, text);
   if (['join', 'j', 'joingc'].includes(name)) {
     const denial = requireOwner(ctx);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     // "Slide to a link": the invite may be in the message being replied to.
     const linkSources = [tail, ctx.quotedText || ''].filter(Boolean).join('\n');
     let code = (linkSources.match(/(?:https?:\/\/)?chat\.whatsapp\.com\/([A-Za-z0-9_-]+)/i) || [])[1];
@@ -397,7 +399,7 @@ async function route(ctx, input) {
   }
   if (['left', 'leave'].includes(name)) {
     const denial = requireOwner(ctx);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     if (!ctx.isGroup) return { handled: true, text: 'Use `left confirm` inside the group Nick should leave.' };
     if (!/^confirm$/i.test(tail)) return { handled: true, text: 'This makes Nick leave the current group. To proceed, run `left confirm`.' };
     try { await groupAdmin.leaveGroup(ctx.sock, ctx.chatId); return { handled: true, text: '✅ Nick left the group.' }; }
@@ -405,7 +407,7 @@ async function route(ctx, input) {
   }
   if (['gclist', 'grouplist', 'listgc'].includes(name)) {
     const denial = requireOwner(ctx);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     try {
       const groups = await ctx.sock.groupFetchAllParticipating();
       const list = Object.entries(groups || {}).slice(0, 40);
@@ -423,7 +425,7 @@ async function route(ctx, input) {
 
   if (name === 'invite' || ['link', 'getlink', 'invitelink', 'linkgc'].includes(name)) {
     const denial = requireGroup(ctx, false);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     try {
       const link = await getInviteLink(ctx);
       return { handled: true, text: link ? `🔗 ${link}` : 'Could not read the invite link.' };
@@ -431,7 +433,7 @@ async function route(ctx, input) {
   }
   if (['resetlink', 'revokelink', 'revoke'].includes(name)) {
     const denial = requireGroup(ctx, true);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     try {
       await ctx.sock.groupRevokeInvite(ctx.chatId);
       const link = await getInviteLink(ctx);
@@ -440,7 +442,7 @@ async function route(ctx, input) {
   }
   if (pictureGetCommands.includes(name)) {
     const denial = requireGroupMember(ctx);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     try {
       const url = await ctx.sock.profilePictureUrl(ctx.chatId, 'image');
       return { handled: true, text: url ? `🖼️ Group photo: ${url}` : 'No group photo is available.' };
@@ -448,14 +450,14 @@ async function route(ctx, input) {
   }
   if (name === 'removeicon') {
     const denial = requireGroup(ctx, true);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     if (typeof ctx.sock.removeProfilePicture !== 'function') return { handled: true, text: 'This WhatsApp client does not expose a safe group-photo removal API.' };
     try { await ctx.sock.removeProfilePicture(ctx.chatId); return { handled: true, text: '✅ Group photo removed.' }; }
     catch (e) { return { handled: true, text: `Could not remove the group photo: ${e.message}` }; }
   }
   if (['groupinfo', 'groupid', 'gcid', 'groupstats', 'gcstats', 'gstats'].includes(name)) {
     const denial = requireGroupMember(ctx);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     try {
       const meta = await metadata(ctx);
       const participants = meta.participants || [];
@@ -468,14 +470,14 @@ async function route(ctx, input) {
   }
   if (['memberlist', 'members', 'groupmembers'].includes(name)) {
     const denial = requireGroup(ctx, false);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     const meta = await metadata(ctx);
     const list = (meta.participants || []).slice(0, 60).map((p, i) => `${i + 1}. ${displayName(p)}${isParticipantAdmin(p) ? ' (admin)' : ''}`);
     return { handled: true, text: list.length ? `👥 *Members (${(meta.participants || []).length})*\n${list.join('\n')}${(meta.participants || []).length > 60 ? '\n… list capped at 60' : ''}` : 'No members found.' };
   }
   if (name === 'tagaway') {
     const denial = requireGroup(ctx, true);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     const meta = await metadata(ctx);
     const away = (meta.participants || []).map((p) => {
       const identities = [p?.participantPn, p?.phoneNumber, p?.participantAlt, p?.id, p?.jid, p?.lid].filter(Boolean);
@@ -489,7 +491,7 @@ async function route(ctx, input) {
   }
   if (['chatstats', 'leaderboard', 'topactive', 'listactive', 'active', 'activeusers', 'listinactive', 'inactive', 'inactiveusers', 'lurkers'].includes(name)) {
     const denial = requireGroup(ctx, false);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     const days = Math.max(1, Math.min(365, Number(tail.match(/\d+/)?.[0]) || 7));
     const meta = await metadata(ctx);
     const activity = getActivity(ctx.chatId, days);
@@ -520,7 +522,7 @@ async function route(ctx, input) {
 
   if (name === 'add') {
     const denial = requireGroup(ctx, true);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     const target = (ctx.mentions || [])[0] || ctx.quotedParticipant;
     if (!target) return { handled: true, text: 'Mention one person to add to this group.' };
     const meta = await metadata(ctx);
@@ -536,7 +538,7 @@ async function route(ctx, input) {
   if (['warn', 'warning', 'unwarn', 'unwarning'].includes(name)) {
     const isWarn = ['warn', 'warning'].includes(name);
     const denial = requireGroup(ctx, isWarn);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     const target = groupControl.findTarget(ctx);
     if (target.error) return { handled: true, text: target.error };
     const userId = numFromJid(target.targetJid);
@@ -560,7 +562,7 @@ async function route(ctx, input) {
   const memberVerb = ({ remove: 'kick', dismiss: 'demote', promot: 'promote', demotepick: 'demote', promotepick: 'promote', kickpick: 'kick' })[name] || (['kick', 'promote', 'demote'].includes(name) ? name : null);
   if (memberVerb) {
     const denial = requireGroup(ctx, true);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     const target = groupControl.findTarget(ctx);
     if (target.error) return { handled: true, text: target.error };
     if (['kick', 'demote'].includes(memberVerb) && ['superadmin', 'super-admin'].includes(String(target.participant.admin ?? target.participant.role).toLowerCase())) {
@@ -582,7 +584,7 @@ async function route(ctx, input) {
   };
   if (name === 'antilink' && /^kick(?:\s+(?:on|off|enable|disable))?$/i.test(tail)) {
     const denial = requireGroup(ctx, false);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     const action = tail.replace(/^kick\s*/i, '').toLowerCase();
     const enabled = !/^(?:off|disable)$/.test(action);
     const settings = moderation.getSettings(ctx.chatId);
@@ -600,7 +602,7 @@ async function route(ctx, input) {
   }
   if (settingAliases[name]) {
     const denial = requireGroup(ctx, false);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     const key = settingAliases[name];
     const forced = name === 'antitagadminon' ? true : name === 'antitagadminoff' ? false : null;
     const action = forced === null ? tail.toLowerCase() : (forced ? 'on' : 'off');
@@ -613,7 +615,7 @@ async function route(ctx, input) {
     if (['antitag', 'antitagadmin', 'antibadword', 'antisticker', 'antiflood', 'antiviewonce'].includes(key)) {
       const botGate = ['antitag', 'antitagadmin', 'antibadword', 'antisticker', 'antiviewonce', 'antiflood'].includes(key);
       const adminDenial = requireGroup(ctx, botGate);
-      if (adminDenial) return { handled: true, text: adminDenial };
+      if (adminDenial) return adminDenial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: adminDenial };
     }
     moderation.updateSettings(ctx.chatId, {
       [key]: enabled,
@@ -623,7 +625,7 @@ async function route(ctx, input) {
   }
   if (name === 'addbadword') {
     const denial = requireGroup(ctx, false);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     if (!tail) return { handled: true, text: 'Usage: addbadword word.' };
     const settings = moderation.getSettings(ctx.chatId);
     const word = tail.toLowerCase().trim().slice(0, 64);
@@ -634,28 +636,28 @@ async function route(ctx, input) {
 
   if (['tagall', 'tag', 'mentionall', 'hidetag', 'htag', 'silent', 'tagadmins', 'tagadmin', 'mentionadmins', 'totag', 'pingtag', 'membertag', 'mtag'].includes(name)) {
     const denial = requireGroup(ctx, true);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     return sendMentions(ctx, name, tail);
   }
   if (['antitagadminon', 'antitagadminoff'].includes(name)) return { handled: true, text: 'Use antitagadmin on/off.' };
 
   if (['setname', 'setgcname', 'setsubject'].includes(name)) {
     const denial = requireGroup(ctx, true);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     if (!tail) return { handled: true, text: `Current group name: ${(await metadata(ctx)).subject || '(unnamed)'}` };
     try { await groupAdmin.setSubject(ctx.sock, ctx.chatId, tail); return { handled: true, text: '✅ Group name updated.' }; }
     catch (e) { return { handled: true, text: `Could not update the group name: ${e.message}` }; }
   }
   if (['setdesc', 'desc', 'groupdesc', 'setdescription'].includes(name)) {
     const denial = requireGroup(ctx, true);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     if (!tail) return { handled: true, text: `Current group description: ${(await metadata(ctx)).desc || '(empty)'}` };
     try { await groupAdmin.setDescription(ctx.sock, ctx.chatId, tail); return { handled: true, text: '✅ Group description updated.' }; }
     catch (e) { return { handled: true, text: `Could not update the group description: ${e.message}` }; }
   }
   if (['close', 'open', 'mute', 'unmute', 'editinfo', 'lockgroup', 'unlockgroup'].includes(name)) {
     const denial = requireGroup(ctx, true);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     const close = ['close', 'mute'].includes(name);
     const infoLock = ['editinfo', 'lockgroup', 'unlockgroup'].includes(name);
     const locked = infoLock ? name !== 'unlockgroup' : close;
@@ -667,7 +669,7 @@ async function route(ctx, input) {
   }
   if (['welcome', 'goodbye', 'setwelcome', 'setevents', 'welcometoggle'].includes(name)) {
     const denial = requireGroup(ctx, true);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     const settings = moderation.getSettings(ctx.chatId);
     if (name === 'setwelcome') {
       if (!tail) return { handled: true, text: 'Usage: setwelcome Welcome {name} to {group}.' };
@@ -694,7 +696,7 @@ async function route(ctx, input) {
   }
   if (['timer', 'countdown'].includes(name)) {
     const denial = requireGroup(ctx, true);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     const timerMatch = tail.match(/^([^\s]+)\s+([\s\S]+)$/);
     const durationMs = timerMatch ? moderation.parseDuration(timerMatch[1]) : null;
     const message = timerMatch?.[2]?.trim();
@@ -714,7 +716,7 @@ async function route(ctx, input) {
   }
   if (/^disp-(?:1|7|90|off)$/.test(name)) {
     const denial = requireGroup(ctx, true);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     if (typeof ctx.sock.groupToggleEphemeral !== 'function') return { handled: true, text: 'This WhatsApp client does not support changing disappearing-message timers.' };
     const seconds = name === 'disp-off' ? 0 : name === 'disp-1' ? 86400 : name === 'disp-7' ? 7 * 86400 : 90 * 86400;
     try { await ctx.sock.groupToggleEphemeral(ctx.chatId, seconds); return { handled: true, text: seconds ? `✅ Disappearing messages set to ${seconds / 86400} day(s).` : '✅ Disappearing messages turned off.' }; }
@@ -722,7 +724,7 @@ async function route(ctx, input) {
   }
   if (name === 'announce' || name === 'broadcast' || name === 'say' || name === 'repeat' || name === 'sayme') {
     const denial = requireGroup(ctx, false);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     const message = tail || (ctx.quotedText || '').trim();
     if (!message) return { handled: true, text: `Usage: ${name} message text.` };
     const actor = numFromJid(ctx.senderJid);
@@ -732,7 +734,7 @@ async function route(ctx, input) {
   }
   if (name === 'roast') {
     const denial = requireGroupMember(ctx);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     const target = groupControl.findTarget(ctx);
     if (target.error) return { handled: true, text: target.error };
     return { handled: true, text: `😄 ${displayName(target.participant)} has the confidence of a Wi-Fi signal with one bar.` };
@@ -746,7 +748,7 @@ async function handleMedia(ctx, input, imageBuffer) {
   const { parsed } = parsedInput(input);
   if (commandPrefix.needsPrefix(parsed)) return { handled: true, text: `This command needs the configured prefix. Try: \`${parsed.prefix}${parsed.text}\`` };
   const denial = requireGroup(ctx, true);
-  if (denial) return { handled: true, text: denial };
+  if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
   if (!Buffer.isBuffer(imageBuffer) || !imageBuffer.length) return { handled: true, text: 'Send or reply to an image with this command to change the group photo.' };
   try { await groupAdmin.setPicture(ctx.sock, ctx.chatId, imageBuffer); return { handled: true, text: '✅ Group photo updated.' }; }
   catch (e) { return { handled: true, text: `Could not update the group photo: ${e.message}` }; }

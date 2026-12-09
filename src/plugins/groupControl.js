@@ -8,6 +8,11 @@ const { numFromJid, toArray } = require('../utils/helpers');
 const commandPrefix = require('./commandPrefix');
 const messageLayout = require('../utils/messageLayout');
 
+// Returned by requireGroup when Nick is not a group admin: the command is
+// handled, but nothing is sent — Nick stays silent instead of replying with
+// a "make me admin" error.
+const SILENT_DENIAL = Symbol('silent-not-bot-admin');
+
 const PROTECTION_KEYS = new Map([
   ['antilink', 'antilink'],
   ['antigrouplink', 'antigrouplink'],
@@ -102,7 +107,7 @@ function findTarget(ctx) {
 function requireGroup(ctx, needBotAdmin = true) {
   if (!ctx.isGroup) return 'This command only works inside a WhatsApp group.';
   if (!isGroupAdmin(ctx)) return messageLayout.accessDenied('group admin');
-  if (needBotAdmin && !isBotAdmin(ctx)) return '⚠️ Make Nick a group admin first; WhatsApp will not let me change group settings yet.';
+  if (needBotAdmin && !isBotAdmin(ctx)) return SILENT_DENIAL;
   return null;
 }
 
@@ -113,7 +118,7 @@ async function route(ctx, input) {
     const value = text.replace(/^gcname\s*/i, '').trim();
     if (commandPrefix.needsPrefix(parsed)) return { handled: true, text: `This command needs the configured prefix. Try: \`${parsed.prefix}${text}\`` };
     const denial = requireGroup(ctx, true);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     if (!value) return { handled: true, text: 'Usage: `gcname New group name`.' };
     try {
       await groupAdmin.setSubject(ctx.sock, ctx.chatId, value);
@@ -126,7 +131,7 @@ async function route(ctx, input) {
     const value = text.replace(/^gcdesc\s*/i, '').trim();
     if (commandPrefix.needsPrefix(parsed)) return { handled: true, text: `This command needs the configured prefix. Try: \`${parsed.prefix}${text}\`` };
     const denial = requireGroup(ctx, true);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     if (!value) return { handled: true, text: 'Usage: `gcdesc New group description`.' };
     try {
       await groupAdmin.setDescription(ctx.sock, ctx.chatId, value);
@@ -162,7 +167,7 @@ async function route(ctx, input) {
 
   if (/^(?:protection|settings)$/i.test(action)) {
     const denial = requireGroup(ctx, false);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     const settings = moderation.getSettings(ctx.chatId);
     const flags = [...PROTECTION_KEYS.entries()].map(([label, key]) => `• ${label}: ${settings[key] ? 'ON' : 'OFF'}`);
     return { handled: true, text: `🛡️ *Group protection*\n${flags.join('\n')}` };
@@ -171,7 +176,7 @@ async function route(ctx, input) {
   const protectionChange = action.match(/^(antilink|antigrouplink|antitag|antibadword)\s+(on|off)$/i);
   if (protectionChange) {
     const denial = requireGroup(ctx, true);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     const settingKey = PROTECTION_KEYS.get(protectionChange[1].toLowerCase());
     const enabled = protectionChange[2].toLowerCase() === 'on';
     moderation.updateSettings(ctx.chatId, { [settingKey]: enabled });
@@ -180,7 +185,7 @@ async function route(ctx, input) {
 
   if (/^(?:open|close|lock|unlock)$/i.test(action)) {
     const denial = requireGroup(ctx, true);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     try {
       if (/^(?:open|close)$/i.test(action)) {
         const closed = action.toLowerCase() === 'close';
@@ -197,7 +202,7 @@ async function route(ctx, input) {
 
   if (/^warnings?$/i.test(action)) {
     const denial = requireGroup(ctx, false);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     const meta = ctx.groupMeta || await groupAdmin.getMetadata(ctx.sock, ctx.chatId).catch(() => null);
     const active = (meta?.participants || []).map((p) => {
       const ids = [p.id, p.jid, p.phoneNumber, p.lid].filter(Boolean);
@@ -212,7 +217,7 @@ async function route(ctx, input) {
   if (warningAction) {
     const shouldWarn = warningAction[1].toLowerCase() === 'warn';
     const denial = requireGroup(ctx, shouldWarn);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     const target = findTarget(ctx);
     if (target.error) return { handled: true, text: target.error };
     const userId = numFromJid(target.targetJid);
@@ -239,7 +244,7 @@ async function route(ctx, input) {
   const memberAction = action.match(/^(kick|promote|demote)(?:\s+.*)?$/i);
   if (memberAction) {
     const denial = requireGroup(ctx, true);
-    if (denial) return { handled: true, text: denial };
+    if (denial) return denial === SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
     const target = findTarget(ctx);
     if (target.error) return { handled: true, text: target.error };
     const targetRole = target.participant.admin ?? target.participant.role;
@@ -265,7 +270,7 @@ async function handleMedia(ctx, input, imageBuffer) {
   const parsed = commandPrefix.parseCommand(input);
   if (commandPrefix.needsPrefix(parsed)) return { handled: true, text: `This command needs the configured prefix. Try: \`${parsed.prefix}gcpp\`` };
   const denial = requireGroup(ctx, true);
-  if (denial) return { handled: true, text: denial };
+  if (denial) return denial === SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
   if (!Buffer.isBuffer(imageBuffer) || !imageBuffer.length) {
     return { handled: true, text: 'Send or reply to an image with `gcpp` to change the group photo.' };
   }
@@ -279,5 +284,5 @@ async function handleMedia(ctx, input, imageBuffer) {
 
 module.exports = {
   route, handleMedia, isGroupPluginCommand, isGroupPictureCommand, helpText, menuCommands,
-  isGroupAdmin, isBotAdmin, findTarget, requireGroup,
+  isGroupAdmin, isBotAdmin, findTarget, requireGroup, SILENT_DENIAL,
 };
