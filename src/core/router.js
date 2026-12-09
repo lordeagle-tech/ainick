@@ -1535,7 +1535,11 @@ if (/^(self[- ]?fix|fix yourself|health check)$/i.test(rawText) && perms.isOwner
 
         const pluginResult = await commandPlugins.route(pluginContext, commandInput);
         if (pluginResult.handled) {
-          const sent = await sendText(jid, pluginResult.text || '');
+          // A handled result with no text is a deliberate silence (e.g. a
+          // group command ignored because Nick is not a group admin) — send
+          // nothing instead of an empty message.
+          if (!pluginResult.text) return;
+          const sent = await sendText(jid, pluginResult.text);
           if (pluginResult.restartAfterReply) {
             setTimeout(() => {
               flushAllSync();
