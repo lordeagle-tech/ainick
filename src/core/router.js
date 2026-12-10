@@ -1710,7 +1710,7 @@ if (/^(self[- ]?fix|fix yourself|health check)$/i.test(rawText) && perms.isOwner
     try {
       const mediaDownloader = require('../features').mediaDownloader;
       const urls = rawText ? mediaDownloader.extractUrls(rawText) : [];
-      const askedDownload = /\b(download|save|fetch|get|pull|dl)\b/i.test(rawText || '')
+      const askedDownload = /\b(download|save|fetch|get|pull|dl|give|send)\b/i.test(rawText || '')
         || /\b(download|save|fetch|dl)\s+(this|the|that)?\s*(post|video|image|reel|link)?\b/i.test(rawText || '');
       const onlyLink = urls.length && String(rawText || '').replace(urls[0].url, '').trim().length < 8;
       const shouldDl = urls.length && (mediaDownloader.isAutolinkOn(jid) || askedDownload || (onlyLink && isAddressed));

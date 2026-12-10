@@ -1494,10 +1494,106 @@ class AIClient {
     if (image && image.length) extra_body.image = image;
     body.extra_body = extra_body;
 
-    const { data } = await this._http(config.ai.providers.agnes, this.nextKey(config.ai.providers.agnes)).post('/images/generations', body);
-    const item = data?.data?.[0];
-    if (!item) throw new Error('Agnes Image returned no result.');
-    return item;
+    try {
+      const { data } = await this._http(config.ai.providers.agnes, this.nextKey(config.ai.providers.agnes)).post('/images/generations', body);
+      const item = data?.data?.[0];
+      if (!item?.url && !item?.b64_json) throw new Error('Agnes Image returned no usable output.');
+      return item;
+    } catch (primaryError) {
+      logger.warn({ err: primaryError.message }, 'Agnes image generation failed; trying OmegaTech Aiflux fallback');
+      try {
+        const result = await this._generateImageFallback({ prompt, ratio, image });
+        logger.info('OmegaTech Aiflux image fallback succeeded');
+        return result;
+      } catch (fallbackError) {
+        throw new Error(
+          `Agnes Image failed: ${primaryError.message}; OmegaTech Aiflux fallback failed: ${fallbackError.message}`,
+          { cause: fallbackError },
+        );
+      }
+    }
+  }
+
+  async _generateImageFallback({ prompt, ratio, image }) {
+    const aspectRatioMap = {
+      '1:1': '1:1',
+      '16:9': '16:9',
+      '9:16': '9:16',
+      '4:3': '4:3',
+      '3:4': '3:4',
+      '2:3': '3:4',
+      '3:2': '4:3',
+      '21:9': '16:9',
+    };
+    const payload = {
+      action: image?.length ? 'edit' : 'gen_image',
+      prompt,
+      mode: 'quality',
+      ...(ratio && aspectRatioMap[ratio] ? { aspectRatio: aspectRatioMap[ratio] } : {}),
+    };
+
+    if (image?.length) {
+      if (image.length > 1) throw new Error('Aiflux fallback supports one reference image at a time.');
+      if (/^https?:\/\//i.test(image[0])) payload.imageUrl = image[0];
+      else if (/^data:image\//i.test(image[0])) payload.imageData = image[0];
+      else throw new Error('Aiflux fallback received an unsupported reference image format.');
+    }
+
+    const response = await axios.post('https://api.omegatech.app/api/ai/Aiflux', payload, {
+      timeout: 180000,
+      maxContentLength: 25 * 1024 * 1024,
+      responseType: 'arraybuffer',
+      headers: { Accept: 'application/json, image/*' },
+    });
+    const bytes = Buffer.isBuffer(response.data) ? response.data : Buffer.from(response.data || []);
+    const contentType = String(response.headers?.['content-type'] || '').toLowerCase();
+    if (contentType.startsWith('image/')) return { b64_json: bytes.toString('base64') };
+
+    let result;
+    try {
+      result = JSON.parse(bytes.toString('utf8'));
+    } catch {
+      throw new Error('Aiflux returned an unrecognized response.');
+    }
+    if (result?.success === false || (result?.statusCode && result.statusCode >= 400)) {
+      throw new Error(String(result?.error || result?.message || result?.data?.error || 'Aiflux rejected the image request.'));
+    }
+
+    const urlKeys = new Set(['url', 'image_url', 'imageurl', 'result_url', 'resulturl']);
+    const findImageUrl = (value, depth = 0) => {
+      if (!value || depth > 6) return null;
+      if (typeof value === 'string') return /^https?:\/\/|^data:image\//i.test(value) ? value : null;
+      if (Array.isArray(value)) {
+        for (const entry of value) {
+          const found = findImageUrl(entry, depth + 1);
+          if (found) return found;
+        }
+        return null;
+      }
+      if (typeof value !== 'object') return null;
+      for (const [key, entry] of Object.entries(value)) {
+        if (urlKeys.has(key.toLowerCase()) && typeof entry === 'string') {
+          const found = findImageUrl(entry, depth + 1);
+          if (found) return found;
+        }
+      }
+      for (const key of ['data', 'result', 'image', 'images', 'output', 'outputs']) {
+        if (key in value) {
+          const found = findImageUrl(value[key], depth + 1);
+          if (found) return found;
+        }
+      }
+      return null;
+    };
+
+    const url = findImageUrl(result);
+    if (!url) throw new Error(String(result?.error || result?.message || 'Aiflux returned no usable image URL.'));
+    if (url.startsWith('data:image/')) {
+      const match = url.match(/^data:image\/[^;]+;base64,(.+)$/i);
+      if (!match) throw new Error('Aiflux returned an unsupported image data URI.');
+      return { b64_json: match[1] };
+    }
+    return { url };
   }
 
   /**

@@ -1347,7 +1347,7 @@ const GENERAL_TOOLS = [
     type: 'function',
     function: {
       name: 'generate_image',
-      description: "Generate an image from a text prompt using Agnes Image, and send it into this chat. To EDIT/restyle the image the user just sent or replied to: just call this with your edit prompt and leave referenceImages empty — the actual image the user sent is attached automatically, you don't need to (and can't) supply its raw data yourself. Only pass referenceImages if you have a real http(s) URL to a DIFFERENT image (e.g. one from a previous generate_image result), never a made-up/placeholder value.",
+      description: "Generate an image from a text prompt using Agnes Image, with OmegaTech Aiflux as an automatic fallback, and send it into this chat. To EDIT/restyle the image the user just sent or replied to: just call this with your edit prompt and leave referenceImages empty — the actual image the user sent is attached automatically, you don't need to (and can't) supply its raw data yourself. Only pass referenceImages if you have a real http(s) URL to a DIFFERENT image (e.g. one from a previous generate_image result), never a made-up/placeholder value.",
       parameters: {
         type: 'object',
         properties: {

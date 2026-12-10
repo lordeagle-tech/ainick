@@ -2196,21 +2196,53 @@ const COMMANDS = [
     },
   },
   {
-    re: /^(tiktok|tt|tik)\s+(https?:\/\/\S+)/i,
+    re: /^(tiktok|tt|tik|igdl|fb1)\s+(https?:\/\/\S+)/i,
     fn: async (a, ctx) => {
-      const url = a[2];
-      await ctx.sock.sendMessage(ctx.chatId, { text: '⬇️ Fetching TikTok...' });
+      const command = a[1].toLowerCase();
+      const platform = ['tiktok', 'tt', 'tik'].includes(command)
+        ? 'tiktok'
+        : command === 'igdl' ? 'instagram' : 'facebook';
+      let url;
       try {
-        const r = await new Promise((resolve) => {
-          https.get(url, { headers: { 'User-Agent': 'Mozilla/5.0' } }, (res) => {
-            const loc = res.headers.location;
-            let d = '';
-            res.on('data', (c) => (d += c));
-            res.on('end', () => resolve({ loc, d }));
-          }).on('error', () => resolve({}));
+        url = new URL(a[2].replace(/[),.;!?]+$/g, ''));
+      } catch {
+        return `❌ Usage: ${command} https://...`;
+      }
+
+      const host = url.hostname.toLowerCase();
+      const hostMatches = (domain) => host === domain || host.endsWith(`.${domain}`);
+      const validHost = platform === 'tiktok'
+        ? hostMatches('tiktok.com')
+        : platform === 'instagram'
+          ? hostMatches('instagram.com') || hostMatches('instagr.am')
+          : hostMatches('facebook.com') || hostMatches('fb.com') || hostMatches('fb.watch') || hostMatches('fb.me');
+      if (!['http:', 'https:'].includes(url.protocol) || !validHost) {
+        return `❌ Send a valid ${platform} link after \`${command}\`.`;
+      }
+
+      const mediaDownloader = require('./mediaDownloader');
+      const userId = numFromJid(ctx.senderJid) || String(ctx.senderJid);
+      if (!mediaDownloader.checkRate(userId)) {
+        return `⚠️ Download limit: ${mediaDownloader.HOURLY_LIMIT}/hour.`;
+      }
+
+      try {
+        await ctx.sock.sendMessage(ctx.chatId, { text: `⬇️ Fetching ${platform} video...` });
+        const post = await mediaDownloader.downloadPost(url.toString());
+        const video = post.videos?.[0];
+        if (!video) return '❌ No downloadable video found. The post may be private, unavailable, or contain only photos.';
+
+        const caption = [post.title, post.caption].filter(Boolean).join('\n').slice(0, 900);
+        await ctx.sock.sendMessage(ctx.chatId, {
+          video,
+          mimetype: 'video/mp4',
+          ...(caption ? { caption } : {}),
         });
-        return `🎵 Found TikTok — download URL resolving may need extra headers. Best via /dl aio downloader command.`;
-      } catch { return '❌ Could not fetch TikTok.'; }
+        return null;
+      } catch (e) {
+        logger.warn({ platform, err: e.message }, 'social video command failed');
+        return `❌ Could not download that ${platform} video. The link may be private or unavailable.`;
+      }
     },
   },
   {
