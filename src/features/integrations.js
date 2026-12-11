@@ -222,11 +222,11 @@ async function createPullRequest({ repoUrl, token, title, body = '', head, base,
 async function getFileContents({ repoUrl, token, path: filePath, ref }) {
   const parsed = parseRepoUrl(repoUrl);
   if (!parsed) throw new Error('Bad repo URL or owner/repo.');
-  if (!filePath) throw new Error('File path is required.');
   const api = client(token);
   const params = {};
   if (ref) params.ref = ref;
-  const { data } = await api.get(`/repos/${parsed.owner}/${parsed.repo}/contents/${encodeURIComponent(filePath).replace(/^%2F/, '')}`, { params })
+  const encodedPath = filePath ? `/${String(filePath).split('/').map(encodeURIComponent).join('/')}` : '';
+  const { data } = await api.get(`/repos/${parsed.owner}/${parsed.repo}/contents${encodedPath}`, { params })
     .catch((e) => {
       if (errStatus(e) === 404) throw new Error(`File not found: ${filePath}`);
       throw new Error(errMsg(e));
@@ -255,8 +255,9 @@ async function upsertFile({ repoUrl, token, path: filePath, content, message, br
   };
   if (branch) body.branch = branch;
   if (sha) body.sha = sha;
+  const encodedPath = String(filePath).split('/').map(encodeURIComponent).join('/');
   const { data } = await api.put(
-    `/repos/${parsed.owner}/${parsed.repo}/contents/${encodeURIComponent(filePath).replace(/^%2F/, '')}`,
+    `/repos/${parsed.owner}/${parsed.repo}/contents/${encodedPath}`,
     body,
   ).catch((e) => { throw new Error(`Upsert failed: ${errMsg(e)}`); });
   return {
@@ -431,6 +432,152 @@ async function searchUserRepos({ token, query, username }) {
   }));
 }
 
+async function getCurrentUser({ token }) {
+  requireToken(token, 'read your GitHub profile');
+  const { data } = await client(token).get('/user');
+  return { login: data.login, name: data.name, url: data.html_url, publicRepos: data.public_repos, followers: data.followers };
+}
+
+async function deleteRepo({ token, repoUrl }) {
+  const parsed = parseRepoUrl(repoUrl);
+  if (!parsed) throw new Error('Bad repo URL or owner/repo.');
+  requireToken(token, 'delete a repository');
+  await client(token).delete(`/repos/${parsed.owner}/${parsed.repo}`);
+  return { ok: true, fullName: `${parsed.owner}/${parsed.repo}` };
+}
+
+async function listBranches({ token, repoUrl, perPage = 20 }) {
+  const parsed = parseRepoUrl(repoUrl);
+  if (!parsed) throw new Error('Bad repo URL or owner/repo.');
+  const { data } = await client(token).get(`/repos/${parsed.owner}/${parsed.repo}/branches`, { params: { per_page: Math.min(20, perPage) } });
+  return data.map((b) => ({ name: b.name, protected: b.protected, sha: b.commit?.sha }));
+}
+
+async function getBranch({ token, repoUrl, branch }) {
+  const parsed = parseRepoUrl(repoUrl);
+  if (!parsed || !branch) throw new Error('Usage: provide a repository and branch name.');
+  const { data } = await client(token).get(`/repos/${parsed.owner}/${parsed.repo}/branches/${encodeURIComponent(branch)}`);
+  return { name: data.name, protected: data.protected, sha: data.commit?.sha, url: data.commit?.html_url, message: data.commit?.commit?.message };
+}
+
+async function listPullRequests({ token, repoUrl, perPage = 10 }) {
+  const parsed = parseRepoUrl(repoUrl);
+  if (!parsed) throw new Error('Bad repo URL or owner/repo.');
+  const { data } = await client(token).get(`/repos/${parsed.owner}/${parsed.repo}/pulls`, { params: { state: 'open', per_page: Math.min(10, perPage) } });
+  return data.map((pr) => ({ number: pr.number, title: pr.title, state: pr.state, url: pr.html_url, head: pr.head?.ref, base: pr.base?.ref }));
+}
+
+async function getLatestRelease({ token, repoUrl }) {
+  const parsed = parseRepoUrl(repoUrl);
+  if (!parsed) throw new Error('Bad repo URL or owner/repo.');
+  const { data } = await client(token).get(`/repos/${parsed.owner}/${parsed.repo}/releases/latest`);
+  return { name: data.name, tag: data.tag_name, url: data.html_url, publishedAt: data.published_at, body: String(data.body || '').slice(0, 3000) };
+}
+
+async function listCommits({ token, repoUrl, perPage = 10 }) {
+  const parsed = parseRepoUrl(repoUrl);
+  if (!parsed) throw new Error('Bad repo URL or owner/repo.');
+  const { data } = await client(token).get(`/repos/${parsed.owner}/${parsed.repo}/commits`, { params: { per_page: Math.min(10, perPage) } });
+  return data.map((c) => ({ sha: c.sha?.slice(0, 10), message: String(c.commit?.message || '').split('\n')[0].slice(0, 180), author: c.commit?.author?.name, url: c.html_url }));
+}
+
+async function searchRepos({ token, query, perPage = 5 }) {
+  const q = String(query || '').trim().slice(0, 180);
+  if (!q) throw new Error('Search query is required.');
+  const { data } = await client(token).get('/search/repositories', { params: { q, per_page: Math.min(5, perPage), sort: 'stars' } });
+  return (data.items || []).map((r) => ({ fullName: r.full_name, url: r.html_url, description: String(r.description || '').slice(0, 180), stars: r.stargazers_count, private: r.private }));
+}
+
+async function forkRepo({ token, repoUrl }) {
+  const parsed = parseRepoUrl(repoUrl);
+  if (!parsed) throw new Error('Bad repo URL or owner/repo.');
+  requireToken(token, 'fork a repository');
+  const { data } = await client(token).post(`/repos/${parsed.owner}/${parsed.repo}/forks`, {});
+  return { fullName: data.full_name, url: data.html_url };
+}
+
+async function starRepo({ token, repoUrl }) {
+  const parsed = parseRepoUrl(repoUrl);
+  if (!parsed) throw new Error('Bad repo URL or owner/repo.');
+  requireToken(token, 'star a repository');
+  await client(token).put(`/user/starred/${parsed.owner}/${parsed.repo}`);
+  return { ok: true, fullName: `${parsed.owner}/${parsed.repo}` };
+}
+
+async function createGist({ token, description, filename, content }) {
+  requireToken(token, 'create a gist');
+  const name = String(filename || 'gist.txt').slice(0, 100);
+  const text = String(content || '');
+  if (!text || Buffer.byteLength(text, 'utf8') > 20000) throw new Error('Gist content must be between 1 byte and 20 KB.');
+  const { data } = await client(token).post('/gists', {
+    description: String(description || '').slice(0, 200),
+    public: false,
+    files: { [name]: { content: text } },
+  });
+  return { url: data.html_url, id: data.id };
+}
+
+async function deleteFile({ token, repoUrl, path: filePath, message, branch }) {
+  const parsed = parseRepoUrl(repoUrl);
+  if (!parsed || !filePath) throw new Error('Repository and file path are required.');
+  requireToken(token, 'delete a file');
+  const api = client(token);
+  const encoded = String(filePath).split('/').map(encodeURIComponent).join('/');
+  const { data: current } = await api.get(`/repos/${parsed.owner}/${parsed.repo}/contents/${encoded}`, { params: branch ? { ref: branch } : {} });
+  if (Array.isArray(current)) throw new Error('The path is a directory; specify a file.');
+  await api.delete(`/repos/${parsed.owner}/${parsed.repo}/contents/${encoded}`, {
+    data: { message: String(message || `Delete ${filePath}`).slice(0, 200), sha: current.sha, ...(branch ? { branch } : {}) },
+  });
+  return { ok: true, path: current.path };
+}
+
+async function upsertBinaryFile({ token, repoUrl, path: filePath, base64, message, branch }) {
+  const parsed = parseRepoUrl(repoUrl);
+  if (!parsed || !filePath) throw new Error('Repository and file path are required.');
+  requireToken(token, 'upload a file');
+  const encoded = String(base64 || '').replace(/\s/g, '');
+  if (!encoded || encoded.length > 1024 * 1024 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) {
+    throw new Error('Provide valid base64 file data (maximum 750 KB).');
+  }
+  const api = client(token);
+  const encodedPath = String(filePath).split('/').map(encodeURIComponent).join('/');
+  let sha;
+  try {
+    const { data } = await api.get(`/repos/${parsed.owner}/${parsed.repo}/contents/${encodedPath}`, { params: branch ? { ref: branch } : {} });
+    if (Array.isArray(data)) throw new Error('The path is a directory; specify a file.');
+    sha = data.sha;
+  } catch (error) {
+    if (error.response?.status !== 404) throw error;
+  }
+  const { data } = await api.put(`/repos/${parsed.owner}/${parsed.repo}/contents/${encodedPath}`, {
+    message: String(message || `Upload ${filePath}`).slice(0, 200),
+    content: encoded,
+    ...(sha ? { sha } : {}),
+    ...(branch ? { branch } : {}),
+  });
+  return { path: data.content?.path || filePath, url: data.content?.html_url, commitUrl: data.commit?.html_url };
+}
+
+async function getRepoZip({ token, repoUrl, branch }) {
+  const parsed = parseRepoUrl(repoUrl);
+  if (!parsed) throw new Error('Bad repo URL or owner/repo.');
+  const api = client(token);
+  let ref = String(branch || '').slice(0, 120);
+  if (!ref) {
+    const { data: repoInfo } = await api.get(`/repos/${parsed.owner}/${parsed.repo}`);
+    ref = String(repoInfo.default_branch || 'main').slice(0, 120);
+  }
+  const { data, headers } = await api.get(`/repos/${parsed.owner}/${parsed.repo}/zipball/${encodeURIComponent(ref)}`, {
+    responseType: 'arraybuffer',
+    maxContentLength: 25 * 1024 * 1024,
+    maxBodyLength: 25 * 1024 * 1024,
+    timeout: 60000,
+  });
+  const buffer = Buffer.from(data);
+  if (!buffer.length || buffer.length > 25 * 1024 * 1024) throw new Error('Archive is empty or exceeds the 25 MB download limit.');
+  return { buffer, filename: `${parsed.owner}-${parsed.repo}.zip`, contentType: headers['content-type'] || 'application/zip' };
+}
+
 module.exports = {
   parseRepoUrl,
   pushFiles,
@@ -446,6 +593,20 @@ module.exports = {
   createPullRequest,
   getFileContents,
   upsertFile,
+  getCurrentUser,
+  deleteRepo,
+  listBranches,
+  getBranch,
+  listPullRequests,
+  getLatestRelease,
+  listCommits,
+  searchRepos,
+  forkRepo,
+  starRepo,
+  createGist,
+  deleteFile,
+  upsertBinaryFile,
+  getRepoZip,
 };
 
 });

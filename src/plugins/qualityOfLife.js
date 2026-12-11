@@ -5,6 +5,7 @@ const net = require('net');
 const { Collection } = require('../db');
 const commandPrefix = require('./commandPrefix');
 const roles = require('../features').roles;
+const afk = require('../features').afk;
 const logger = require('../logger');
 const memory = require('../core/memory');
 const groupCommands = require('./groupCommands');
@@ -20,6 +21,8 @@ const menuCommands = [
   'sticker battle', 'sticker battle on', 'sticker battle off', 'sticker battle score',
   'quote', 'quote of the day', 'roast', 'hype',
   'ocr', 'read this',
+  'autoreply <away message>', 'autoreply off', 'awayreply <away message>', 'ar <away message>',
+  'autoreplylist', 'autoreplydel',
 ];
 
 const DIGEST_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -59,6 +62,33 @@ function saveSettings(chatId, next) {
 
 function isStickerBattleEnabled(chatId) {
   return getSettings(chatId).stickerBattle !== false;
+}
+
+function handleAwayReply(ctx, name, tail) {
+  const current = afk.getAfk(ctx.senderJid);
+  if (name === 'autoreplylist') {
+    return {
+      handled: true,
+      text: current
+        ? `💤 Your away reply is active: ${clean(current.reason, 240)}`
+        : 'No away reply is active. Set one with `autoreply <message>`.',
+    };
+  }
+  if (name === 'autoreplydel' || /^(?:off|delete|clear)$/i.test(tail)) {
+    const removed = afk.clearAfk(ctx.senderJid);
+    return { handled: true, text: removed ? '✅ Your away reply is off.' : 'No away reply was active.' };
+  }
+  if (!tail) {
+    return {
+      handled: true,
+      text: current
+        ? `Your away reply is active: ${clean(current.reason, 240)}\nUse \`autoreply <message>\` to change it or \`autoreply off\` to clear it.`
+        : 'Usage: `autoreply <away message>` · `autoreply off` · `autoreplylist`',
+    };
+  }
+  if ([...tail].length > 300) return { handled: true, text: 'Away replies are limited to 300 characters.' };
+  const entry = afk.setAfk(ctx.senderJid, tail);
+  return { handled: true, text: `✅ Your away reply is active: ${clean(entry.reason, 240)}` };
 }
 
 function extractUrl(input) {
@@ -363,6 +393,9 @@ async function route(ctx, input) {
   }
   if (name === 'preview') return handleLinkCheck(ctx, tail);
   if (name === 'digest') return handleDigest(ctx, tail);
+  if (['autoreply', 'awayreply', 'ar', 'autoreplylist', 'autoreplydel'].includes(name)) {
+    return handleAwayReply(ctx, name, tail);
+  }
   if (name === 'sticker' && /^battle\b/i.test(tail)) {
     return handleStickerBattle(ctx, tail.replace(/^battle\s*/i, ''));
   }

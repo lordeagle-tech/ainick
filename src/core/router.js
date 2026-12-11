@@ -1,5 +1,5 @@
 // Runtime dependencies live in ./registry so this file stays focused on routing.
-const { downloadMediaMessage } = require('@lordeagle21/baileys');
+const { downloadMediaMessage, getButtonReplyInfo } = require('@lordeagle21/baileys');
 const fs = require('fs');
 const path = require('path');
 const config = require('../config');
@@ -57,6 +57,8 @@ const chatFont = require('../utils/chatFont');
 const messageLayout = require('../utils/messageLayout');
 
 const spam = new Map();
+const afkNoticeTimes = new Map();
+const AFK_NOTICE_COOLDOWN_MS = 5 * 60 * 1000;
 // Serialize turns per chat/user to prevent overlapping history updates.
 const agentQueues = new Map();
 // Combine rapid messages from the same user (DM or group) before replying.
@@ -198,11 +200,29 @@ function statusCommandCard(command, startedAt) {
 }
 
 const CORE_NORMAL_MENU_SECTIONS = [
-  { title: 'Menu & Status', commands: ['menu', 'help', 'commands', 'normal menu', 'up', 'alive', 'ping', 'ping2', 'uptime', 'test'] },
+  { title: 'Menu & Status', commands: ['menu', 'help', 'commands', 'bot commands', 'bot info', 'normal menu', 'up', 'alive', 'ping', 'ping2', 'uptime', 'test'] },
   { title: 'Games', commands: ['games', 'game list', 'game leaderboard', 'stop game', 'wordgrid', 'trivia', 'scramble', 'guess', 'riddle', 'hangman', 'crossword', 'spelling bee', 'wyr', 'emoji game', 'quiz', 'ttt', 'blackjack', 'coinflip', 'slot'] },
-  { title: 'Utilities', commands: ['usage', 'ctx', 'compact', 'forget me', 'reset memory', 'help more', 'check link', 'digest now', 'quote', 'callad', 'donate', 'support', 'setprefix'] },
+  { title: 'Utilities', commands: ['usage', 'ctx', 'compact', 'forget me', 'reset memory', 'help more', 'check link', 'digest now', 'quote', 'getdp', 'callad', 'donate', 'support', 'setprefix'] },
 ];
 const EXACT_CORE_COMMANDS = new Set(CORE_NORMAL_MENU_SECTIONS[0].commands);
+const MAIN_MENU_BUTTONS = [
+  { id: 'menu:commands', displayText: 'All commands' },
+  { id: 'menu:about', displayText: 'About Nick' },
+  { id: 'menu:support', displayText: 'Support' },
+];
+const COMMAND_REPLY_BUTTONS = [
+  { id: 'nav:menu', displayText: 'Main menu' },
+  { id: 'nav:commands', displayText: 'All commands' },
+  { id: 'nav:support', displayText: 'Support' },
+];
+const MAIN_MENU_BUTTON_ACTIONS = new Map([
+  ['menu:commands', 'normal menu'],
+  ['menu:about', 'bot info'],
+  ['menu:support', 'support'],
+  ['nav:menu', 'menu'],
+  ['nav:commands', 'normal menu'],
+  ['nav:support', 'support'],
+]);
 
 function isCoreMenuCommand(input) {
   const text = String(input || '').trim().toLowerCase();
@@ -254,7 +274,7 @@ function buildMenuText(isOwner = false) {
 │ Ask a question, search the web, get help writing or coding, or summarize a link.
 │ Ask for an image, share a photo for analysis, or send a document or voice note.
 │
-│ Type \`normal menu\` to see the available commands.${ownerSection}
+│ Tap a button below or type \`normal menu\` to see the available commands.${ownerSection}
 ╰──────────⊷`;
 }
 
@@ -340,6 +360,7 @@ function makeRouter({ sock, aiClient, senderName }) {
     if (sent?.key) autoreply.addBotMessage(sent.key);
     return sent;
   }
+  const sendTrackedText = sendText;
 
   // Stickers need the same tracking as text so a reply to Nick's sticker is
   // recognised as a call and the battle can continue.
@@ -350,7 +371,10 @@ function makeRouter({ sock, aiClient, senderName }) {
   }
 
   async function sendCommandText(jid, text, opts = {}) {
-    return sendText(jid, messageLayout.commandResponse(text), opts);
+    return sendText(jid, messageLayout.commandResponse(text), {
+      ...opts,
+      buttons: opts.buttons || COMMAND_REPLY_BUTTONS,
+    });
   }
 
   async function sendGameResult(jid, result, opts = {}) {
@@ -465,6 +489,14 @@ function makeRouter({ sock, aiClient, senderName }) {
   }
 
 async function handleIncoming(msg) {
+    let commandReplyButtonsEnabled = false;
+    const sendText = (target, body, opts = {}) => sendTrackedText(
+      target,
+      body,
+      commandReplyButtonsEnabled
+        ? { ...opts, buttons: opts.buttons || COMMAND_REPLY_BUTTONS }
+        : opts,
+    );
     const commandStartedAt = process.hrtime.bigint();
     // Rate-limit owner error DMs (same signature at most once per 2 min)
     if (!handleIncoming._errCooldown) handleIncoming._errBag = new Map();
@@ -550,6 +582,7 @@ async function handleIncoming(msg) {
     // - PUBLIC mode: every non-blocked chat member can talk to the bot (no owner-only filter)
     // - PRIVATE/lockdown: only owner/sudo/admin
     // Staff always pass so the bot is never invisible to them.
+    if (obsidian.isBanned(senderJid)) return;
     if (!senderIsElevated) {
       if (obsidian.isGlobalPrivate()) {
         if (!handleIncoming._privLogAt || Date.now() - handleIncoming._privLogAt > 60000) {
@@ -597,14 +630,17 @@ async function handleIncoming(msg) {
       }
       return cur;
     }
-    const mt = unwrapMessage(msg.message);
-    if (!mt) {
+    const unwrappedMt = unwrapMessage(msg.message);
+    if (!unwrappedMt) {
       // Common when Baileys failed to decrypt (SessionError) — message key arrives, body is empty.
       if (msg.messageStubType || msg.key?.id) {
         logger.debug({ id: msg.key?.id, remote: jid, stub: msg.messageStubType }, 'skip: empty message body (possible decrypt failure)');
       }
       return;
     }
+    const buttonReply = getButtonReplyInfo(unwrappedMt);
+    const buttonAction = MAIN_MENU_BUTTON_ACTIONS.get(buttonReply?.id);
+    const mt = buttonAction ? { ...unwrappedMt, conversation: buttonAction } : unwrappedMt;
 
     const botNameList = (config.behavior && config.behavior.botNames) || ['broken'];
     // Re-resolved after group metadata at line ~1179, so this must stay mutable.
@@ -637,6 +673,8 @@ async function handleIncoming(msg) {
       explicitCall, isAddressed, isBareCall, knownBot, botSignature,
       levelNoticeTagsSelf,
     } = gate;
+    commandReplyButtonsEnabled = commandPlugins.isExplicitCommand(cleanText)
+      || isCoreMenuCommand(cleanText);
 
     // Mass-tag announcements from ordinary members are not calls, even if Nick's
     // LID is in the recipient list. Drop them before any AI/tool path sees them.
@@ -1186,6 +1224,32 @@ if (/^(self[- ]?fix|fix yourself|health check)$/i.test(rawText) && perms.isOwner
     // supplied a mapping. This is critical for @mentions, XP, roles and moderation.
     const jidMap = jidResolver.buildMap(sock, msg, groupMeta);
     const resolvedMentions = await jidResolver.normalizeManyWithSock(mentions, sock, jidMap, groupMeta);
+    if (!msg.key?.fromMe) {
+      const afkReason = afk.parseAfkCommand(rawText);
+      if (afkReason) afk.setAfk(senderJid, afkReason);
+      else afk.clearAfk(senderJid);
+    }
+    if (!msg.key?.fromMe) {
+      const awayTargets = [...resolvedMentions];
+      if (quotedParticipantRaw) {
+        awayTargets.push(jidResolver.resolve(quotedParticipantRaw, jidMap) || quotedParticipantRaw);
+      }
+      const now = Date.now();
+      const notices = [];
+      for (const target of new Set(awayTargets.filter(Boolean).map(String))) {
+        if (numFromJid(target) === numFromJid(senderJid)) continue;
+        const status = afk.getAfk(target);
+        if (!status) continue;
+        const noticeKey = `${jid}:${numFromJid(target) || target}`;
+        if (now - (afkNoticeTimes.get(noticeKey) || 0) < AFK_NOTICE_COOLDOWN_MS) continue;
+        afkNoticeTimes.set(noticeKey, now);
+        notices.push(`${names.displayLabel(target, isGroup ? jid : null, groupMeta)} is away: ${String(status.reason || 'AFK').slice(0, 120)}`);
+      }
+      if (afkNoticeTimes.size > 2000) {
+        for (const [key, at] of afkNoticeTimes) if (now - at > AFK_NOTICE_COOLDOWN_MS) afkNoticeTimes.delete(key);
+      }
+      if (notices.length) await sendText(jid, `💤 ${notices.join('\n💤 ')}`);
+    }
     selfNums = jidResolver.selfIds(sock, jidMap);
     // Learn/resolve LID mappings from Baileys' persistent mapping store when available.
     // This is async because getPNForLID is async in Baileys 6.7.x.
@@ -1423,6 +1487,13 @@ if (/^(self[- ]?fix|fix yourself|health check)$/i.test(rawText) && perms.isOwner
       mentions: resolvedMentions,
       quotedParticipant,
       quotedText: quotedText || null,
+      quotedMessageKey: quotedMessageId ? {
+        remoteJid: jid,
+        id: quotedMessageId,
+        ...(quotedParticipant || quotedParticipantRaw ? { participant: quotedParticipant || quotedParticipantRaw } : {}),
+        fromMe: !!quotedContext?.quotedMessage?.key?.fromMe
+          || jidResolver.isSelfJid(quotedParticipant || quotedParticipantRaw, sock),
+      } : null,
       imageMime: mt.imageMessage?.mimetype || quotedUnwrapped?.imageMessage?.mimetype || '',
       // Plugin code expects an array here; selfIds() returns a Set.
       botJids: toArray(selfNums),
@@ -1454,7 +1525,7 @@ if (/^(self[- ]?fix|fix yourself|health check)$/i.test(rawText) && perms.isOwner
       // Unaddressed messages must not enter the command/AI path.
       // Owner control commands remain available without a tag because they are
       // explicit privileged commands, not conversational replies.
-      const ownerControlCommand = /^(?:private|public|open|unlock|lockdown|owner[- ]only|group[- ]only|groups[- ]only|dm[- ]only|dms[- ]only|private[- ]chat[- ]only|all[- ]chats|scope[- ]all|all|maintenance(?:\s+(?:on|off))?|ignore(?:\s+(?:this\s+)?(?:chat|here))?|mute(?:\s+(?:this\s+)?(?:chat|here))?|silence(?:\s+(?:this\s+)?(?:chat|here))?|listen(?:\s+(?:to\s+)?(?:this\s+)?(?:chat|here))?|unignore(?:\s+(?:this\s+)?(?:chat|here))?|unsilence(?:\s+(?:this\s+)?(?:chat|here))?|clear\s+ignored(?:\s+chats)?|owner\s+status|bot\s+status|autostatus(?:\s+view)?(?:\s+(?:on|off|enable|disable|status))?|autotyping(?:\s+(?:on|off|enable|disable|status))?|autoread(?:\s+(?:on|off|enable|disable|status))?|block(?:\s+[\s\S]+)?|unblock(?:\s+[\s\S]+)?|blocklist|mode(?:\s+(?:public|private))?)$/i;
+      const ownerControlCommand = /^(?:private|public|open|unlock|lockdown|owner[- ]only|group[- ]only|groups[- ]only|dm[- ]only|dms[- ]only|private[- ]chat[- ]only|all[- ]chats|scope[- ]all|all|maintenance(?:\s+(?:on|off))?|ignore(?:\s+(?:this\s+)?(?:chat|here))?|mute(?:\s+(?:this\s+)?(?:chat|here))?|silence(?:\s+(?:this\s+)?(?:chat|here))?|listen(?:\s+(?:to\s+)?(?:this\s+)?(?:chat|here))?|unignore(?:\s+(?:this\s+)?(?:chat|here))?|unsilence(?:\s+(?:this\s+)?(?:chat|here))?|clear\s+ignored(?:\s+chats)?|owner\s+status|bot\s+status|autostatus(?:\s+view)?(?:\s+(?:on|off|enable|disable|status))?|autotyping(?:\s+(?:on|off|enable|disable|status))?|autoread(?:\s+(?:on|off|enable|disable|status))?|block(?:\s+[\s\S]+)?|unblock(?:\s+[\s\S]+)?|blocklist|logout|mode(?:\s+(?:public|private))?)$/i;
       const addressedNow = isAddressed || (senderIsElevated && ownerControlCommand.test(t))
         || (senderIsOwner && /^restart$/i.test(t));
       if (addressedNow) {
@@ -1544,6 +1615,13 @@ if (/^(self[- ]?fix|fix yourself|health check)$/i.test(rawText) && perms.isOwner
             setTimeout(() => {
               flushAllSync();
               logger.info('Owner requested restart; exiting for supervisor restart.');
+              process.exit(0);
+            }, 1500);
+          }
+          if (pluginResult.shutdownAfterReply) {
+            setTimeout(() => {
+              flushAllSync();
+              logger.info('Owner requested shutdown; exiting.');
               process.exit(0);
             }, 1500);
           }
@@ -1683,7 +1761,7 @@ if (/^(self[- ]?fix|fix yourself|health check)$/i.test(rawText) && perms.isOwner
         // daily question removed
         // group challenge removed
         if (/^normal\s+menu$/i.test(t)) return sendText(jid, buildNormalMenuText({ isOwner: senderIsOwner, isGroup }));
-        if (/^(help|menu|commands)$/i.test(t)) return sendText(jid, buildMenuText(senderIsOwner));
+        if (/^(?:help|menu|commands|bot commands)$/i.test(t)) return sendText(jid, buildMenuText(senderIsOwner), { buttons: MAIN_MENU_BUTTONS });
         const statusAlias = t.match(/^(?:\/|!)?(up|ping|ping2|uptime|alive|test)$/i);
         if (statusAlias) return sendText(jid, statusCommandCard(statusAlias[1], commandStartedAt));
 
@@ -1878,7 +1956,10 @@ if (/^(self[- ]?fix|fix yourself|health check)$/i.test(rawText) && perms.isOwner
       commandImageBuffer,
       commandVideoBuffer,
       commandAudioBuffer,
-      audioMime
+      audioMime,
+      stickerBuffer || quotedStickerBuffer,
+      documentBuffer,
+      attachmentInfo
     );
     if (mediaPluginResult.handled) {
       if (mediaPluginResult.stickerBuffer) {
@@ -1924,8 +2005,8 @@ if (/^(self[- ]?fix|fix yourself|health check)$/i.test(rawText) && perms.isOwner
       if (/^normal\s+menu$/i.test(commandPlugins.parseCommand(cleanText.trim()).text)) {
         return sendCommandText(jid, buildNormalMenuText({ isOwner: senderIsOwner, isGroup }));
       }
-      if (/^(help|menu|commands)$/i.test(cleanText.trim())) {
-        return sendText(jid, buildMenuText(senderIsOwner));
+      if (/^(?:help|menu|commands|bot commands)$/i.test(cleanText.trim())) {
+        return sendText(jid, buildMenuText(senderIsOwner), { buttons: MAIN_MENU_BUTTONS });
       }
 
       if (/^(?:\/ctx|ctx|usage|token\s*usage)$/i.test(cleanText.trim())) {
@@ -2011,7 +2092,9 @@ if (/^(self[- ]?fix|fix yourself|health check)$/i.test(rawText) && perms.isOwner
           }
         }
 
-        if (/\b(send|pack|zip)\b.*\b(as\s+)?zip\b/i.test(t) || /^(pack|zip)\s*(this|it|media|file)?$/i.test(t)) {
+        if (/\b(send|pack|zip)\b.*\b(as\s+)?zip\b/i.test(t)
+          || /^(pack|zip)\s*(this|it|media|file)?$/i.test(t)
+          || /^tozip(?:\s+(?:this|it|media|file))?$/i.test(commandPlugins.parseCommand(t).text.trim())) {
           try {
             const AdmZip = require('adm-zip');
             const zip = new AdmZip();

@@ -48,7 +48,7 @@ function makeSender(sock) {
     if (!cleaned) return null;
     const parts = chunkText(cleaned, 4000).filter(Boolean);
     // Never tag with @lid — WhatsApp needs phone JIDs for real mentions
-    const sendOpts = { ...opts };
+    const { buttons, ...sendOpts } = opts;
     if (Array.isArray(sendOpts.mentions) && sendOpts.mentions.length) {
       try {
         const names = require('../features').names;
@@ -66,9 +66,14 @@ function makeSender(sock) {
       }
     }
     let lastMsg = null;
-    for (const part of parts) {
+    for (let index = 0; index < parts.length; index += 1) {
+      const part = parts[index];
       try {
-        lastMsg = await sock.sendMessage(jid, { text: part, ...(sendOpts.mentions?.length ? { mentions: sendOpts.mentions } : {}) }, sendOpts);
+        lastMsg = await sock.sendMessage(jid, {
+          text: part,
+          ...(sendOpts.mentions?.length ? { mentions: sendOpts.mentions } : {}),
+          ...(buttons?.length && index === parts.length - 1 ? { buttons } : {}),
+        }, sendOpts);
       } catch (e) {
         logger.warn({ err: e.message }, 'send text failed');
       }

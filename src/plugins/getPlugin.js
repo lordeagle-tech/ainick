@@ -10,11 +10,32 @@ const { extractCommandCode, stripJs } = require('./codeExtractor');
 const ROOT = path.resolve(__dirname, '../..');
 const PLUGINS_DIR = path.resolve(__dirname);
 const ROUTER_FILE = path.join(ROOT, 'src', 'core', 'router.js');
+const stateFile = path.join(ROOT, 'data', 'plugin_state.json');
+
+function readPluginState() {
+  try { return JSON.parse(fsSyncRead(stateFile))?.disabled || []; }
+  catch { return []; }
+}
+
+function fsSyncRead(file) {
+  return require('node:fs').readFileSync(file, 'utf8');
+}
+
+function writePluginState(disabled) {
+  const fsSync = require('node:fs');
+  fsSync.mkdirSync(path.dirname(stateFile), { recursive: true });
+  fsSync.writeFileSync(stateFile, JSON.stringify({ disabled: [...new Set(disabled.map(String))].sort() }, null, 2));
+}
+
+function isPluginEnabled(name) {
+  const stem = String(name || '').replace(/\.js$/i, '').toLowerCase();
+  return !readPluginState().some((x) => String(x).toLowerCase() === stem);
+}
 
 function parse(input) {
   const parsed = commandPrefix.parseCommand(input);
   const text = parsed.text.trim();
-  const match = text.match(/^(?:get\s+(?:plugins?|commands?|code)|getplugins?|getcommand|getcode|plugins?\s+get)(?:\s+([\s\S]*))?$/i);
+  const match = text.match(/^(?:get\s+(?:plugins?|commands?|code)|getplugins?|getcommand|getcode|plugins?\s+get|addplug|addplugin|delplug|delplugin|removeplug|plugincontrol|pluginmenu|plugmanager|plugincount|pluginlist|plugins)(?:\s+([\s\S]*))?$/i);
   return { parsed, text, matched: !!match, tail: (match?.[1] || '').trim() };
 }
 
@@ -114,6 +135,39 @@ async function route(ctx, input) {
   }
   if (!isOwner(ctx)) return { handled: true, text: messageLayout.accessDenied('owner') };
 
+  const name = parsed.text.trim().match(/^([^\s]+)/)?.[1]?.toLowerCase();
+  if (/^(?:addplug|addplugin|delplug|delplugin|removeplug)$/.test(name)) {
+    const targetName = tail.replace(/\.(?:js)$/i, '').trim();
+    if (!targetName || /[\\/]|\.{2}|https?:|^[a-z]:/i.test(targetName)) {
+      return { handled: true, text: 'Provide only a registered local plugin name. URLs, code, paths, and traversal are not accepted.' };
+    }
+    const files = await pluginFiles();
+    const exact = files.find((file) => file.replace(/\.js$/i, '').toLowerCase() === targetName.toLowerCase());
+    if (!exact) return { handled: true, text: `No registered local plugin matches "${targetName}". Use pluginlist to see available modules.` };
+    const protectedFiles = new Set(['index.js', 'getPlugin.js', 'codeExtractor.js', 'commandPrefix.js']);
+    if (protectedFiles.has(exact)) return { handled: true, text: 'That bundled core module cannot be disabled or removed.' };
+    const stem = exact.replace(/\.js$/i, '').toLower();
+    const disabled = readPluginState();
+    const isAdd = /^(?:addplug|addplugin)$/.test(name);
+    if (isAdd) {
+      writePluginState(disabled.filter((item) => item.toLowerCase() !== stem));
+      return { handled: true, text: `✅ Local plugin "${stem}" enabled. Bundled source was not changed.` };
+    }
+    writePluginState([...disabled.filter((item) => item.toLowerCase() !== stem), stem]);
+    return { handled: true, text: `✅ Local plugin "${stem}" disabled for routing. Its bundled source was preserved.` };
+  }
+
+  if (/^(?:plugincontrol|pluginmenu|plugmanager|plugincount|pluginlist|plugins)$/.test(name)) {
+    const files = await pluginFiles();
+    const registered = files.filter((file) => !['index.js', 'getPlugin.js', 'codeExtractor.js', 'commandPrefix.js'].includes(file));
+    const enabled = registered.filter((file) => isPluginEnabled(file));
+    const lines = registered.map((file) => {
+      const stem = file.replace(/\.js$/i, '');
+      return `${isPluginEnabled(file) ? '✅' : '⛔'} ${stem}`;
+    });
+    return { handled: true, text: `🧩 *Local plugin registry* (${enabled.length}/${registered.length} enabled)\n${lines.join('\n')}\nUse addplug <name> or delplug <name>. Source removal and chat-supplied code/URLs are not allowed.` };
+  }
+
   if (!tail || /^(?:list|menu|\?)$/i.test(tail)) {
     const files = await pluginFiles();
     return {
@@ -157,4 +211,13 @@ async function route(ctx, input) {
   }
 }
 
-module.exports = { route, isCommand, menuCommands: ['get command <name>', 'get plugin <file>', 'get plugins'] };
+module.exports = {
+  route,
+  isCommand,
+  isPluginEnabled,
+  menuCommands: [
+    'get command <name>', 'get plugin <file>', 'getplugin <plugin/command>', 'get plugins',
+    'plugincontrol', 'pluginmenu', 'plugmanager', 'plugincount', 'pluginlist', 'plugins',
+    'addplug <name>', 'addplugin <name>', 'delplug <name>', 'delplugin <name>', 'removeplug <name>',
+  ],
+};

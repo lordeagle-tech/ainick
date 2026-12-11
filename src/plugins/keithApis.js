@@ -6,12 +6,14 @@ const net = require('node:net');
 const API_BASE = 'https://keithhostdeploysite-22l75uk5-ff0ccc337078.herokuapp.com';
 const API_TIMEOUT_MS = 15000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const BIBLE_API_TIMEOUT_MS = 12000;
+const BIBLE_MAX_RESPONSE_BYTES = 512 * 1024;
 const menuCommands = [
   'keith api', 'keithapi', 'keithai', 'movie', 'news', 'football news', 'sports news',
-  'ytsearch', 'bible', 'biblesearch', 'random verse', 'fruit', 'translate', 'shorten', 'fancy',
+  'ytsearch', 'bible', 'biblesearch', 'bverse', 'verse', 'searchbible', 'findverse', 'bsearch', 'random verse', 'fruit', 'translate', 'shorten', 'fancy',
   'truth', 'dare', 'quote', 'fact', 'wyr', 'would you rather',
 ];
-const COMMAND_PATTERN = /^(?:keith\s+api|keithapi|keithai\s+\S[\s\S]*|movie\s+\S[\s\S]*|ytsearch\s+\S[\s\S]*|(?:football|sports)\s+news|news(?:\s+\S[\s\S]*)?|bible(?:\s+search)?\s+\S[\s\S]*|biblesearch\s+\S[\s\S]*|random\s+verse|fruit\s+\S[\s\S]*|translate\s+(?:to\s+)?[a-z]{2,5}\s+\S[\s\S]*|shorten\s+\S[\s\S]*|fancy\s+\S[\s\S]*|truth|dare|quote|fact|wyr|would\s+you\s+rather)$/i;
+const COMMAND_PATTERN = /^(?:keith\s+api|keithapi|keithai\s+\S[\s\S]*|movie\s+\S[\s\S]*|ytsearch\s+\S[\s\S]*|(?:football|sports)\s+news|news(?:\s+\S[\s\S]*)?|(?:bible(?:\s+search)?|biblesearch|bverse|verse|searchbible|findverse|bsearch)(?:\s+\S[\s\S]*)?|random\s+verse|fruit\s+\S[\s\S]*|translate\s+(?:to\s+)?[a-z]{2,5}\s+\S[\s\S]*|shorten\s+\S[\s\S]*|fancy\s+\S[\s\S]*|truth|dare|quote|fact|wyr|would\s+you\s+rather)$/i;
 
 function isCommand(input) {
   return COMMAND_PATTERN.test(commandPrefix.parseCommand(input).text.trim());
@@ -55,6 +57,93 @@ async function requestJson(path, params = {}) {
     throw new Error(String(data.error || 'API request failed').slice(0, 240));
   }
   return data?.result ?? data;
+}
+
+async function requestPublicBible(path) {
+  const url = new URL(path, 'https://bible-api.com/');
+  url.searchParams.set('translation', 'kjv');
+  const response = await fetch(url, {
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(BIBLE_API_TIMEOUT_MS),
+  });
+  if (!response.ok) throw new Error(`Bible API returned HTTP ${response.status}`);
+  if (!response.body) throw new Error('Bible API returned an empty response');
+  const declaredLength = Number(response.headers.get('content-length') || 0);
+  if (declaredLength > BIBLE_MAX_RESPONSE_BYTES) throw new Error('Bible API response exceeded the size limit');
+
+  const chunks = [];
+  let totalBytes = 0;
+  for await (const chunk of response.body) {
+    totalBytes += chunk.length;
+    if (totalBytes > BIBLE_MAX_RESPONSE_BYTES) throw new Error('Bible API response exceeded the size limit');
+    chunks.push(chunk);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw new Error('Bible API returned invalid JSON');
+  }
+}
+
+async function requestPublicBibleSearch(query) {
+  const url = new URL('/api', 'https://api.biblesupersearch.com');
+  url.searchParams.set('bible', 'kjv');
+  url.searchParams.set('search', query.slice(0, 120));
+  url.searchParams.set('limit', '5');
+  const response = await fetch(url, {
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(BIBLE_API_TIMEOUT_MS),
+  });
+  if (!response.ok) throw new Error(`Bible search API returned HTTP ${response.status}`);
+  if (!response.body) throw new Error('Bible search API returned an empty response');
+  const declaredLength = Number(response.headers.get('content-length') || 0);
+  if (declaredLength > BIBLE_MAX_RESPONSE_BYTES) throw new Error('Bible search response exceeded the size limit');
+
+  const chunks = [];
+  let totalBytes = 0;
+  for await (const chunk of response.body) {
+    totalBytes += chunk.length;
+    if (totalBytes > BIBLE_MAX_RESPONSE_BYTES) throw new Error('Bible search response exceeded the size limit');
+    chunks.push(chunk);
+  }
+  let data;
+  try {
+    data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw new Error('Bible search API returned invalid JSON');
+  }
+  if (!Array.isArray(data?.results)) {
+    const reason = Array.isArray(data?.errors) ? data.errors.join('; ') : 'no results were returned';
+    throw new Error(`Bible search API failed: ${String(reason).slice(0, 180)}`);
+  }
+  return data;
+}
+
+function formatPublicBibleVerse(result, fallbackReference = 'Random verse') {
+  const verse = result?.random_verse;
+  const reference = nonEmpty(result?.reference || (verse ? `${verse.book} ${verse.chapter}:${verse.verse}` : fallbackReference));
+  const verseText = nonEmpty(result?.text || verse?.text);
+  if (!verseText) throw new Error('No Bible verse was returned');
+  return `📖 *${reference} · KJV*\n${verseText.slice(0, 2200)}\n\nSource: Bible API · King James Version (public domain).`;
+}
+
+function formatPublicBibleSearch(data, query) {
+  const verses = [];
+  for (const result of data.results) {
+    const chapters = result?.verses?.kjv || {};
+    for (const chapter of Object.values(chapters)) {
+      for (const [verseNumber, verse] of Object.entries(chapter || {})) {
+        const reference = `${nonEmpty(result.book_name) || 'Book'} ${nonEmpty(result.chapter_verse) || `${verse.chapter || '?'}:${verse.verse || verseNumber}`}`;
+        const text = nonEmpty(verse?.text);
+        if (text) verses.push(`• *${reference}* — ${text.slice(0, 450)}`);
+        if (verses.length >= 5) break;
+      }
+      if (verses.length >= 5) break;
+    }
+    if (verses.length >= 5) break;
+  }
+  if (!verses.length) return 'No Bible search results were returned.';
+  return `📖 *Bible search: ${query.slice(0, 100)}*\n${verses.join('\n')}\n\nSource: Bible SuperSearch API · King James Version (public domain).`;
 }
 
 function failureMessage(error) {
@@ -110,7 +199,7 @@ function formatBibleSearch(result) {
   return `📖 *Bible search: ${nonEmpty(result.query) || 'results'}*\n${verses.slice(0, 5).map((verse) => {
     const reference = nonEmpty(verse.reference) || 'Verse';
     return `• *${reference}*`;
-  }).join('\n')}`;
+  }).join('\n')}\nSource: Keith API Bible search (references only).`;
 }
 
 function formatYouTubeSearch(result) {
@@ -140,7 +229,7 @@ async function handle(ctx, text) {
       '• `news [search terms]`',
       '• `football news`',
       '• `ytsearch <query>`',
-      '• `bible <query>` / `biblesearch <query>` / `random verse`',
+      '• `bible <query>` / `biblesearch <query>` / `bverse <reference>` / `findverse <query>` / `random verse`',
       '• `translate <language-code> <text>`',
       '• `shorten <http(s) URL>` / `fancy <text>`',
       '• `fruit <name>` / `keithai <prompt>`',
@@ -197,17 +286,20 @@ async function handle(ctx, text) {
     return formatYouTubeSearch(result);
   }
 
-  const bible = text.match(/^(?:bible(?:\s+search)?|biblesearch)\s+([\s\S]+)$/i);
+  const bible = text.match(/^(?:bible(?:\s+search)?|biblesearch|bverse|verse|searchbible|findverse|bsearch)(?:\s+([\s\S]+))?$/i);
   if (bible) {
-    const result = await requestJson('/bible/search', { q: bible[1].trim().slice(0, 160) });
-    return formatBibleSearch(result);
+    if (!bible[1]?.trim()) {
+      return '*Bible commands*\n• `bible <search terms>` / `biblesearch <search terms>`\n• `bverse <reference or terms>` / `verse <reference or terms>`\n• `random verse`';
+    }
+    const query = bible[1].trim().slice(0, 100);
+    if (/^[\p{L}\d][\p{L}\d .:'-]{0,60}\s+\d{1,3}(?::\d{1,3}(?:[-,]\d{1,3})?)?$/u.test(query)) {
+      return formatPublicBibleVerse(await requestPublicBible(encodeURIComponent(query)), query);
+    }
+    return formatPublicBibleSearch(await requestPublicBibleSearch(query), query);
   }
 
   if (/^random\s+verse$/i.test(text)) {
-    const result = await requestJson('/random/bible');
-    const verse = result?.verse;
-    if (!verse || !nonEmpty(verse.text)) throw new Error('No random Bible verse was returned');
-    return `📖 *${verse.book} ${verse.chapter}:${verse.verse}*\n${verse.text.slice(0, 1200)}`;
+    return formatPublicBibleVerse(await requestPublicBible('data/kjv/random'));
   }
 
   const translate = text.match(/^translate\s+(?:to\s+)?([a-z]{2,5})\s+([\s\S]+)$/i);

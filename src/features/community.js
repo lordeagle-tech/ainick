@@ -1093,6 +1093,20 @@ const COMMANDS = [
     },
   },
   {
+    re: /^logout$/i, owner: true,
+    fn: async (args, ctx) => {
+      if (typeof ctx.sock.logout !== 'function') return '❌ WhatsApp logout is unavailable on this connection.';
+      setTimeout(async () => {
+        try {
+          await ctx.sock.logout('Owner requested WhatsApp logout');
+        } catch (e) {
+          logger.error({ err: e.message }, 'owner-requested WhatsApp logout failed');
+        }
+      }, 1200);
+      return '🔓 Logging out of WhatsApp and unlinking this device. Nick will need a new pairing code to connect again.';
+    },
+  },
+  {
     re: /^(shutdown|poweroff)$/i, owner: true,
     fn: async (args, ctx) => {
       setTimeout(() => process.exit(0), 500);
@@ -1134,9 +1148,30 @@ const COMMANDS = [
     },
   },
   {
-    re: /^botinfo$/i,
+    re: /^(?:botinfo|bot\s+info)$/i,
     fn: async (args, ctx) => {
-      return `🤖 *Broken*\nA fast, opinionated WhatsApp agent.\nGames, economy, moderation, vision, image/video gen.\nUptime: ${Math.floor(process.uptime() / 60)}m.`;
+      const packageInfo = require('../../package.json');
+      return `🤖 *Nick AI*\nWhatsApp AI assistant\nVersion: ${packageInfo.version || 'unknown'}\nNode.js: ${process.version}\nUptime: ${Math.floor(process.uptime() / 60)}m.`;
+    },
+  },
+  {
+    re: /^getdp$/i,
+    fn: async (args, ctx) => {
+      const mentions = [...new Set((ctx.mentions || []).filter(Boolean).map(String))];
+      if (mentions.length > 1) return '❌ Mention or reply to one member at a time.';
+      const target = mentions[0] || ctx.quotedParticipant;
+      if (!target) return 'Reply to a member’s message or mention them, then send `getdp`.';
+      if (/@lid$/i.test(target)) return '❌ I could not resolve that member. Mention them again or reply to their message.';
+
+      try {
+        const url = await ctx.sock.profilePictureUrl(target, 'image');
+        if (!url) return 'No display picture is available, or their WhatsApp privacy settings restrict it.';
+        await ctx.sock.sendMessage(ctx.chatId, { image: { url }, caption: '🖼️ Display picture' });
+        return null;
+      } catch (e) {
+        logger.info({ err: e.message }, 'getdp profile picture unavailable');
+        return 'No display picture is available, or their WhatsApp privacy settings restrict it.';
+      }
     },
   },
 
@@ -1178,7 +1213,19 @@ const COMMANDS = [
 
   // ---------- group control (admin/owner) ----------
   {
-    re: /^unban\s+(?:@)?(\d+)/i, admin: true,
+    re: /^ban\s+(?:@)?(\d+)/i, owner: true,
+    fn: async (args, ctx) => {
+      const number = numFromJid(args[1]);
+      if (!number) return '❌ Could not resolve a valid user number.';
+      banned.set(number, true);
+      try {
+        if (ctx.isGroup) await ctx.sock.groupParticipantsUpdate(ctx.chatId, [`${number}@s.whatsapp.net`], 'remove');
+      } catch {}
+      return `✅ @${number} is banned bot-wide and will be blocked from using Nick.`;
+    },
+  },
+  {
+    re: /^unban\s+(?:@)?(\d+)/i, owner: true,
     fn: async (args, ctx) => {
       banned.delete(numFromJid(args[1]));
       return `✅ @${args[1]} unbanned.`;

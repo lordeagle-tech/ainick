@@ -6,25 +6,26 @@
 
 const dns = require('node:dns').promises;
 const net = require('node:net');
+const https = require('node:https');
 const axios = require('axios');
 const commandPrefix = require('./commandPrefix');
 const roles = require('../features').roles;
 const messageLayout = require('../utils/messageLayout');
 
-const FETCH_COMMANDS = new Set(['fetch', 'get', 'curl']);
+const FETCH_COMMANDS = new Set(['fetch', 'get', 'curl', 'urlto', 'urlconvert']);
 const DNS_COMMANDS = new Set(['dns', 'dnslookup', 'nslookup']);
 const PORT_COMMANDS = new Set(['portscan', 'portcheck', 'scanport']);
 const PING_COMMANDS = new Set(['netping', 'httpcheck', 'httpping']);
 const MENU_COMMANDS = new Set(['netmenu', 'netloc', 'networkmenu', 'locationmenu']);
 
 const menuCommands = [
-  'fetch', 'get', 'curl',
+  'fetch', 'get', 'curl', 'urlto', 'urlconvert',
   'netmenu', 'networkmenu', 'netloc', 'locationmenu',
   'dns', 'dnslookup', 'nslookup',
   'portscan', 'portcheck', 'scanport',
   'netping', 'httpcheck', 'httpping',
 ];
-const publicMenuCommands = ['fetch', 'get', 'curl'];
+const publicMenuCommands = ['fetch', 'get', 'curl', 'urlto', 'urlconvert'];
 const ownerMenuCommands = ['netmenu', 'dns', 'portscan', 'netping'];
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
@@ -44,7 +45,7 @@ function commandText(input) {
 }
 
 function isCommand(input) {
-  return /^(?:fetch|get|curl|netmenu|networkmenu|netloc|locationmenu|dns|dnslookup|nslookup|portscan|portcheck|scanport|netping|httpcheck|httpping)(?:\s|$)/i.test(commandText(input));
+  return /^(?:fetch|get|curl|urlto|urlconvert|netmenu|networkmenu|netloc|locationmenu|dns|dnslookup|nslookup|portscan|portcheck|scanport|netping|httpcheck|httpping)(?:\s|$)/i.test(commandText(input));
 }
 
 function safe(value, limit = 180) {
@@ -79,7 +80,14 @@ function isPrivateIp(value) {
   const mapped = raw.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
   if (mapped) return isPrivateIp(mapped[1]);
   if (!net.isIP(raw)) return false;
-  if (raw === '::' || raw === '::1' || raw.startsWith('fc') || raw.startsWith('fd') || raw.startsWith('fe80')) return true;
+  if (net.isIP(raw) === 6) {
+    const first = raw.split(':')[0].padStart(4, '0');
+    return raw === '::' || raw === '::1'
+      || /^(fc|fd|fe80|ff)/i.test(raw)
+      || /^2001:(?:0|10|db8):/i.test(raw)
+      || /^2002:/i.test(raw)
+      || !/^[23]/.test(first);
+  }
   const v4 = raw.split('.').map(Number);
   if (v4.length !== 4) return false;
   if (v4[0] === 0 || v4[0] === 10 || v4[0] === 127) return true;
@@ -87,23 +95,31 @@ function isPrivateIp(value) {
   if (v4[0] === 172 && v4[1] >= 16 && v4[1] <= 31) return true;
   if (v4[0] === 192 && v4[1] === 168) return true;
   if (v4[0] === 100 && v4[1] >= 64 && v4[1] <= 127) return true;
+  if (v4[0] === 192 && ((v4[1] === 0 && (v4[2] === 0 || v4[2] === 2)) || (v4[1] === 88 && v4[2] === 99))) return true;
+  if (v4[0] === 198 && (v4[1] === 18 || v4[1] === 19 || (v4[1] === 51 && v4[2] === 100))) return true;
+  if (v4[0] === 203 && v4[1] === 0 && v4[2] === 113) return true;
+  if (v4[0] >= 224) return true;
   return false;
 }
 
 /** Validate a user URL and (for public commands) reject local/private hosts. */
-async function normalizeUrl(raw, { allowPrivate = false } = {}) {
+async function normalizeUrl(raw, { allowPrivate = false, httpsOnly = false } = {}) {
   let candidate = String(raw || '').trim();
   if (!/^https?:\/\//i.test(candidate)) candidate = `https://${candidate}`;
   let url;
   try { url = new URL(candidate); } catch { return { error: 'Enter a valid URL.' }; }
   if (!/^https?:$/i.test(url.protocol)) return { error: 'Only http:// and https:// URLs are supported.' };
+  if (httpsOnly && url.protocol !== 'https:') return { error: 'Only public HTTPS URLs are allowed.' };
+  if (httpsOnly && url.port && url.port !== '443') return { error: 'Public HTTPS fetches use port 443 only.' };
   if (url.username || url.password) return { error: 'URLs containing credentials are not allowed.' };
   let host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (!host) return { error: 'Enter a valid URL.' };
 
+  let address = null;
   if (!allowPrivate) {
     const blockedName = host === 'localhost' || host.endsWith('.localhost')
-      || host.endsWith('.local') || host.endsWith('.internal');
+      || host.endsWith('.local') || host.endsWith('.internal')
+      || host.endsWith('.test') || host.endsWith('.invalid') || host.endsWith('.example');
     if (blockedName) return { error: 'Local/private hosts are not allowed.' };
     let addresses;
     if (net.isIP(host)) {
@@ -116,8 +132,26 @@ async function normalizeUrl(raw, { allowPrivate = false } = {}) {
       }
     }
     if (!addresses.length || addresses.some(isPrivateIp)) return { error: 'Local/private hosts are not allowed.' };
+    address = addresses[0];
   }
-  return { url: url.toString() };
+  return { url: url.toString(), address };
+}
+
+function pinnedHttpsAgent(host, address) {
+  const expectedHost = String(host || '').replace(/^\[|\]$/g, '').toLowerCase();
+  const family = net.isIP(address);
+  return new https.Agent({
+    lookup(hostname, options, callback) {
+      if (typeof options === 'function') {
+        callback = options;
+        options = {};
+      }
+      const requestedHost = String(hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+      if (requestedHost !== expectedHost) return callback(new Error('Unexpected redirect host.'));
+      if (options?.all) return callback(null, [{ address, family }]);
+      return callback(null, address, family);
+    },
+  });
 }
 
 function fetchErrorMessage(error, target) {
@@ -135,22 +169,27 @@ async function fetchRawUrl(raw) {
   let current = original;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const check = await normalizeUrl(current);
+    const check = await normalizeUrl(current, { httpsOnly: true });
     if (check.error) return { error: check.error };
     current = check.url;
 
     let response;
+    const agent = pinnedHttpsAgent(new URL(current).hostname, check.address);
     try {
       response = await axios.get(current, {
         timeout: FETCH_TIMEOUT_MS,
         maxRedirects: 0,
         maxContentLength: MAX_FETCH_BYTES,
         responseType: 'arraybuffer',
+        httpsAgent: agent,
+        proxy: false,
         headers: { 'User-Agent': UA, Accept: '*/*' },
         validateStatus: () => true,
       });
     } catch (error) {
       return { error: fetchErrorMessage(error, current) };
+    } finally {
+      agent.destroy();
     }
 
     const location = response.headers?.location;
@@ -215,7 +254,7 @@ async function fetchCommand(ctx, raw) {
   if (!raw) {
     return { handled: true, text: [
       '*Nick AI · Fetch*',
-      'Fetch a public URL and show its status, headers and content.',
+      'Fetch a public HTTPS URL and show its status, headers and content.',
       'Usage: `fetch <url>` (aliases: `get`, `curl`)',
       'Example: `fetch https://api.github.com`',
       'Text/JSON is previewed; images, audio, video and other files are sent directly.',
@@ -427,7 +466,7 @@ function netMenu() {
     '┃   • `netping <host>`',
     '┃     aliases: `nslookup`, `portcheck`, `httpcheck`',
     '┃',
-    '┃ _Public fetch blocks local/private addresses._',
+    '┃ _Fetch uses HTTPS only and blocks local/private addresses._',
     '╰──────────⊷',
   ].join('\n') };
 }

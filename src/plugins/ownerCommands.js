@@ -4,10 +4,16 @@ const roles = require('../features').roles;
 const commandPrefix = require('./commandPrefix');
 const { numFromJid, toArray } = require('../utils/helpers');
 const messageLayout = require('../utils/messageLayout');
+const { Collection } = require('../db');
+const fs = require('node:fs');
+const path = require('node:path');
+const AdmZip = require('adm-zip');
+
+const bugLog = new Collection('nick_bug_log', {});
 
 function isOwnerPluginCommand(input) {
   const parsed = commandPrefix.parseCommand(input);
-  return /^(?:owner\s+(?:menu|help|commands|status|daemon|groups)|restart(?:\s|$)|addowner(?:\s|$)|setprefix(?:\s|$)|setpp(?:\s|$)|vps\s+service(?:\s|$))/i.test(parsed.text);
+  return /^(?:owner\s+(?:menu|help|commands|status|daemon|groups)|restart(?:\s|$)|shutdown(?:\s|$)|addowner(?:\s|$)|set(?:prefix|public|private)(?:\s|$)|changeprefix(?:\s|$)|buglog(?:\s|$)|clearbuglog(?:\s|$)|gitpull(?:\s|$)|gitzip(?:\s|$)|botupdate(?:\s|$)|setpp(?:\s|$)|vps\s+service(?:\s|$))/i.test(parsed.text);
 }
 
 function isSetProfilePictureCommand(input) {
@@ -20,7 +26,8 @@ function command(label) {
 
 const menuCommands = [
   'owner menu', 'owner help', 'owner commands', 'owner status', 'model', 'private', 'public', 'owner daemon', 'owner groups',
-  'restart', 'addowner', 'addsudo', 'addadmin', 'roles', 'block', 'unblock', 'blocklist', 'setpp', 'vps service',
+  'restart', 'shutdown', 'logout', 'bot status', 'vps', 'addowner', 'addsudo', 'addadmin', 'roles', 'block', 'unblock', 'blocklist',
+  'setprefix', 'changeprefix', 'setpublic', 'setprivate', 'buglog', 'clearbuglog', 'gitpull', 'gitzip', 'botupdate', 'setpp', 'vps service',
 ];
 
 function ownerMenu() {
@@ -32,6 +39,9 @@ function ownerMenu() {
     `• \`${command('private')}\` / \`${command('public')}\``,
     `• \`${command('owner daemon on|off|status')}\` / \`${command('owner groups on|off|status')}\``,
     `• \`${command('restart')}\``,
+    `• \`${command('logout')}\` — unlink WhatsApp; a new pairing code will be required`,
+    `• \`${command('bot status')}\``,
+    `• \`${command('vps')}\` — read-only VPS/runtime status`,
     `• \`${command('addowner @member')}\``,
     `• \`${command('addsudo @member')}\` / \`${command('addadmin @member')}\``,
     `• \`${command('roles')}\``,
@@ -85,6 +95,81 @@ async function route(ctx, input) {
     return { handled: true, text: '♻️ Restarting Nick AI through the VPS supervisor. I should be back shortly.', restartAfterReply: true };
   }
 
+  if (/^shutdown(?:\s|$)/i.test(text)) {
+    if (!/^shutdown$/i.test(text)) return { handled: true, text: `Usage: \`${command('shutdown')}\`.` };
+    return { handled: true, text: '💤 Nick AI is shutting down.', shutdownAfterReply: true };
+  }
+
+  if (/^set(?:public|private)$/i.test(text) || /^set(?:public|private)\s+/i.test(text)) {
+    const mode = /^setpublic/i.test(text) ? 'public' : 'private';
+    if (!/^set(?:public|private)$/i.test(text)) return { handled: true, text: `Usage: \`${command(`set${mode}`)}\`.` };
+    try {
+      const obsidian = require('../features').obsidian;
+      obsidian.set('mode', mode);
+      obsidian.set('lockdown', false);
+      if (mode === 'public') obsidian.set('scope', 'all');
+      return { handled: true, text: mode === 'public'
+        ? '🔓 Public mode ON — normal responses are restored.'
+        : '🔒 Private mode ON — only owner/sudo/admin users will receive replies.' };
+    } catch (e) {
+      return { handled: true, text: `Could not change bot mode: ${e.message}` };
+    }
+  }
+
+  if (/^buglog(?:\s+([\s\S]+))?$/i.test(text)) {
+    const match = text.match(/^buglog(?:\s+([\s\S]+))?$/i);
+    if (!match?.[1]) {
+      const entries = bugLog.get('entries', []) || [];
+      return { handled: true, text: entries.length
+        ? `🐛 *Bug log* (${entries.length})\n${entries.slice(-20).map((entry, i) => `${i + 1}. ${String(entry).slice(0, 300)}`).join('\n')}`
+        : 'Bug log is empty.' };
+    }
+    const entries = bugLog.get('entries', []) || [];
+    entries.push(`[${new Date().toISOString()}] ${match[1].trim().slice(0, 1000)}`);
+    bugLog.set('entries', entries.slice(-500));
+    return { handled: true, text: '✅ Bug report saved to the local bug log.' };
+  }
+
+  if (/^clearbuglog$/i.test(text)) {
+    bugLog.set('entries', []);
+    return { handled: true, text: '✅ Bug log cleared.' };
+  }
+
+  if (/^gitpull(?:\s|$)|^botupdate(?:\s|$)|^gitzip(?:\s|$)/i.test(text)) {
+    if (/^gitzip(?:\s|$)/i.test(text)) {
+      if (!/^gitzip$/i.test(text)) return { handled: true, text: `Usage: \`${command('gitzip')}\`.` };
+      try {
+        const root = path.resolve(__dirname, '../..');
+        const zip = new AdmZip();
+        zip.addLocalFolder(root, 'ainick', (entry) => {
+          const normalized = entry.split(/[\\\\/]/).join('/').toLowerCase();
+          return !/(^|\/)(\.git|node_modules|sessions|auth|logs|storage|coverage)(\/|$)/.test(normalized);
+        });
+        const buffer = zip.toBuffer();
+        await ctx.sock.sendMessage(ctx.chatId, { document: buffer, mimetype: 'application/zip', fileName: 'ainick-source.zip', caption: '🗜️ Nick AI local source archive' });
+        return { handled: true };
+      } catch (e) {
+        return { handled: true, text: `Could not create the local source archive: ${e.message}` };
+      }
+    }
+
+    if (/^gitpull(?:\s|$)/i.test(text) && !/^gitpull$/i.test(text)) return { handled: true, text: `Usage: \`${command('gitpull')}\`.` };
+    if (/^botupdate(?:\s|$)/i.test(text) && !/^botupdate$/i.test(text)) return { handled: true, text: `Usage: \`${command('botupdate')}\`.` };
+    try {
+      const gitOps = require('../features').gitOps;
+      const result = await gitOps.gitPull(path.resolve(__dirname, '../..'));
+      if (!result?.ok) return { handled: true, text: `⚠️ Git pull failed: ${result?.error || 'Unknown error'}` };
+      const restart = /^botupdate$/i.test(text) && process.env.NICK_AI_SUPERVISED === '1';
+      return {
+        handled: true,
+        text: `✅ Git pull complete. Branch: ${result.branch || 'unknown'}; changes: ${result.changed ? 'yes' : 'none'}.${restart ? ' Restarting now.' : result.changed ? ' Restart manually to load the update.' : ''}`,
+        ...(restart ? { restartAfterReply: true } : {}),
+      };
+    } catch (e) {
+      return { handled: true, text: `Git pull failed: ${e.message}` };
+    }
+  }
+
   if (/^owner\s+status$/i.test(text)) {
     try {
       const obsidian = require('../features').obsidian;
@@ -114,7 +199,7 @@ async function route(ctx, input) {
     return { handled: true, text: `✅ ${mode === 'daemon' ? 'Daemon' : 'Group response'} mode is now ${enabled ? 'ON' : 'OFF'}.` };
   }
 
-  const prefixMatch = text.match(/^setprefix(?:\s+(.+))?$/i);
+  const prefixMatch = text.match(/^(?:setprefix|changeprefix)(?:\s+(.+))?$/i);
   if (prefixMatch) {
     if (!prefixMatch[1]) {
       const current = commandPrefix.getPrefix();

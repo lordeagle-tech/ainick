@@ -4,12 +4,13 @@ const commandPrefix = require('./commandPrefix');
 const stickers = require('../features').stickers;
 const logger = require('../logger');
 
-const menuCommands = ['sticker', 's'];
-const usageText = 'Send or reply to an image or video with `sticker` (or `s`) to convert it. Short videos become animated stickers with sound when possible.';
+const STICKER_COMMAND = /^(?:sticker|s|tosticker|tos)$/i;
+const menuCommands = ['sticker', 's', 'tosticker', 'tos'];
+const usageText = 'Send or reply to an image or video with `sticker` / `tosticker` (or `s` / `tos`) to convert it. Short videos become animated stickers with sound when possible.';
 
 async function route(ctx, input) {
   const parsed = commandPrefix.parseCommand(input);
-  if (!/^(?:sticker|s)$/i.test(parsed.text.trim())) return { handled: false };
+  if (!STICKER_COMMAND.test(parsed.text.trim())) return { handled: false };
   if (commandPrefix.needsPrefix(parsed)) {
     return { handled: true, text: `Use your command prefix: \`${parsed.prefix}sticker\` or \`${parsed.prefix}s\`.` };
   }
@@ -22,7 +23,7 @@ async function route(ctx, input) {
 async function handleMedia(_ctx, input, imageBuffer, videoBuffer) {
   const parsed = commandPrefix.parseCommand(input);
   const command = parsed.text.trim();
-  if (!/^(?:sticker|s)$/i.test(command)) return { handled: false };
+  if (!STICKER_COMMAND.test(command)) return { handled: false };
   if (commandPrefix.needsPrefix(parsed)) {
     return { handled: true, text: `Use your command prefix: \`${parsed.prefix}sticker\` or \`${parsed.prefix}s\`.` };
   }

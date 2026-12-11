@@ -64,16 +64,20 @@ const VOICE_HINTS = {
   ja: 'ja-JP-NanamiNeural',
   ko: 'ko-KR-SunHiNeural',
 };
-const MEDIA_COMMANDS = new Set(['readqr', 'tomp3', 'tovn']);
+const MEDIA_COMMANDS = new Set([
+  'readqr', 'tomp3', 'tovn', 'toaudio', 'toaud', 'toptt', 'tovoice',
+  'toimg', 'toimage', 'tovideo', 'tovid', 'todoc', 'todocument', 'tozip',
+]);
 const COMMAND_NAMES = new Set([
-  'tts', 'wallpaper',
+  'tts', 'saytt', 'saytts', 'wallpaper',
   ...MEDIA_COMMANDS,
   ...Object.keys(REACTIONS),
   ...Object.keys(REACTION_ALIASES),
 ]);
 const menuCommands = [
-  'tts <text>',
-  'readqr', 'tomp3', 'tovn',
+  'tts <text>', 'saytt <text>', 'saytts <text>',
+  'readqr', 'tomp3', 'toaudio', 'toaud', 'tovn', 'toptt', 'tovoice',
+  'toimg', 'toimage', 'tovideo', 'tovid', 'todoc', 'todocument', 'tozip',
   'wallpaper <query>',
   ...Object.keys(REACTIONS).map((name) => `${name} [@user]`),
 ];
@@ -323,14 +327,98 @@ async function handleConvert(ctx, commandName, buffer, mime, isVideo = false) {
   }
 }
 
-async function handleMedia(ctx, input, imageBuffer, videoBuffer, audioBuffer, audioMime) {
+async function handleStickerToImage(ctx, stickerBuffer) {
+  if (!ctx?.sock || !ctx?.chatId) return { handled: true, text: 'Image conversion is unavailable in this context.' };
+  if (!Buffer.isBuffer(stickerBuffer) || stickerBuffer.length < 32) {
+    return { handled: true, text: 'Reply to a sticker with `toimg` or `toimage`.' };
+  }
+  try {
+    const image = await sharp(stickerBuffer).png().toBuffer();
+    await ctx.sock.sendMessage(ctx.chatId, { image, mimetype: 'image/png', caption: '🖼️ Sticker converted to image.' });
+    return { handled: true, text: null };
+  } catch (error) {
+    return { handled: true, text: `❌ Sticker image conversion failed: ${safe(error?.message, 220)}` };
+  }
+}
+
+async function handleStickerToVideo(ctx, stickerBuffer) {
+  if (!ctx?.sock || !ctx?.chatId) return { handled: true, text: 'Video conversion is unavailable in this context.' };
+  if (!Buffer.isBuffer(stickerBuffer) || stickerBuffer.length < 32) {
+    return { handled: true, text: 'Reply to an animated sticker with `tovideo` or `tovid`.' };
+  }
+  const ffmpeg = tts.resolveFfmpeg();
+  if (!ffmpeg) return { handled: true, text: '❌ FFmpeg is not available for sticker-to-video conversion.' };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nickai-sticker-video-'));
+  const inputPath = path.join(dir, 'sticker.webp');
+  const outputPath = path.join(dir, 'sticker.mp4');
+  try {
+    fs.writeFileSync(inputPath, stickerBuffer);
+    await execFileP(ffmpeg, [
+      '-y', '-v', 'error', '-i', inputPath, '-an', '-t', '10',
+      '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2', '-pix_fmt', 'yuv420p',
+      '-c:v', 'libx264', '-movflags', '+faststart', outputPath,
+    ], { timeout: 120000, maxBuffer: 2 * 1024 * 1024 });
+    const video = fs.readFileSync(outputPath);
+    if (!video.length) throw new Error('FFmpeg produced an empty video');
+    await ctx.sock.sendMessage(ctx.chatId, {
+      video,
+      mimetype: 'video/mp4',
+      caption: '🎥 Animated sticker converted to video.',
+    });
+    return { handled: true, text: null };
+  } catch (error) {
+    return { handled: true, text: `❌ Sticker video conversion failed: ${safe(error?.message, 220)}` };
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+}
+
+async function handleToDocument(ctx, imageBuffer, videoBuffer, audioBuffer, audioMime, stickerBuffer, documentBuffer, attachmentInfo) {
+  if (!ctx?.sock || !ctx?.chatId) return { handled: true, text: 'Document conversion is unavailable in this context.' };
+  const source = documentBuffer ? {
+    buffer: documentBuffer,
+    mimetype: attachmentInfo?.mimetype || 'application/octet-stream',
+    fileName: attachmentInfo?.fileName || 'file.bin',
+  } : stickerBuffer ? {
+    buffer: stickerBuffer, mimetype: 'image/webp', fileName: 'sticker.webp',
+  } : imageBuffer ? {
+    buffer: imageBuffer, mimetype: 'image/jpeg', fileName: 'image.jpg',
+  } : videoBuffer ? {
+    buffer: videoBuffer, mimetype: 'video/mp4', fileName: 'video.mp4',
+  } : audioBuffer ? {
+    buffer: audioBuffer, mimetype: audioMime || 'audio/ogg', fileName: 'audio.ogg',
+  } : null;
+  if (!source?.buffer?.length) return { handled: true, text: 'Reply to or send media with `todoc` / `todocument` to resend it as a document.' };
+  try {
+    await ctx.sock.sendMessage(ctx.chatId, {
+      document: source.buffer,
+      mimetype: source.mimetype,
+      fileName: source.fileName,
+      caption: '📎 Sent as a document.',
+    });
+    return { handled: true, text: null };
+  } catch (error) {
+    return { handled: true, text: `❌ Could not send media as a document: ${safe(error?.message, 220)}` };
+  }
+}
+
+async function handleMedia(ctx, input, imageBuffer, videoBuffer, audioBuffer, audioMime, stickerBuffer, documentBuffer, attachmentInfo) {
   const { parsed, name } = parse(input);
   if (!MEDIA_COMMANDS.has(name)) return { handled: false };
   if (commandPrefix.needsPrefix(parsed)) {
     return { handled: true, text: `This command needs the configured prefix. Try: \`${parsed.prefix}${parsed.text}\`` };
   }
+  if (name === 'tozip') return { handled: false };
+  if (name === 'toimg' || name === 'toimage') return handleStickerToImage(ctx, stickerBuffer);
+  if (name === 'tovideo' || name === 'tovid') return handleStickerToVideo(ctx, stickerBuffer);
+  if (name === 'todoc' || name === 'todocument') {
+    return handleToDocument(ctx, imageBuffer, videoBuffer, audioBuffer, audioMime, stickerBuffer, documentBuffer, attachmentInfo);
+  }
   if (name === 'readqr') return handleReadQr(ctx, imageBuffer);
-  return handleConvert(ctx, name, videoBuffer || audioBuffer, audioMime, !!videoBuffer);
+  const convertCommand = ['toptt', 'tovoice'].includes(name) ? 'tovn'
+    : ['toaudio', 'toaud'].includes(name) ? 'tomp3'
+      : name;
+  return handleConvert(ctx, convertCommand, videoBuffer || audioBuffer, audioMime, !!videoBuffer);
 }
 
 async function route(ctx, input) {
@@ -340,7 +428,7 @@ async function route(ctx, input) {
     return { handled: true, text: `This command needs the configured prefix. Try: \`${parsed.prefix}${parsed.text}\`` };
   }
   if (MEDIA_COMMANDS.has(name)) return { handled: false };
-  if (name === 'tts') return handleTts(ctx, tail);
+  if (['tts', 'saytt', 'saytts'].includes(name)) return handleTts(ctx, tail);
   if (name === 'wallpaper') return handleWallpaper(ctx, tail);
   if (COMMAND_NAMES.has(name)) return handleReaction(ctx, name);
   return { handled: false };

@@ -6,14 +6,14 @@ const commandPrefix = require('./commandPrefix');
 const messageLayout = require('../utils/messageLayout');
 const packageInfo = require('../../package.json');
 
-const menuCommands = ['about', 'vpsinfo'];
+const menuCommands = ['about', 'vpsinfo', 'vps'];
 
 function parsedText(input) {
   return commandPrefix.parseCommand(input).text.trim();
 }
 
 function isCommand(input) {
-  return /^(?:about|vpsinfo)$/i.test(parsedText(input));
+  return /^(?:about|vpsinfo|vps)$/i.test(parsedText(input));
 }
 
 function formatBytes(bytes) {
@@ -75,7 +75,7 @@ async function route(ctx, input) {
   const text = parsed.text.trim();
   if (!isCommand(input)) return { handled: false };
   if (/^about$/i.test(text)) return { handled: true, text: aboutText() };
-  if (/^vpsinfo$/i.test(text)) {
+  if (/^(?:vpsinfo|vps)$/i.test(text)) {
     if (commandPrefix.needsPrefix(parsed)) {
       return { handled: true, text: `This command needs the configured prefix. Try: \`${parsed.prefix}${text}\`` };
     }

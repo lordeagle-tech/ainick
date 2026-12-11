@@ -47,6 +47,7 @@ function hasTextContent(message) {
         (type) => typeof content[type]?.caption === 'string',
       )
       || typeof content.buttonsResponseMessage?.selectedDisplayText === 'string'
+      || typeof content.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson === 'string'
       || typeof content.listResponseMessage?.title === 'string'
       || typeof content.templateButtonReplyMessage?.selectedDisplayText === 'string'
     ) return true;

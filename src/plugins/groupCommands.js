@@ -4,6 +4,7 @@ const logger = require('../logger');
 const groupAdmin = require('../features').groupAdmin;
 const moderation = require('../features').moderation;
 const birthdays = require('../features').birthdays;
+const sharp = require('sharp');
 const permissions = require('../utils/permissions');
 const roles = require('../features').roles;
 const afk = require('../features').afk;
@@ -20,6 +21,7 @@ const MAX_BULK_REMOVALS = 10;
 const GROUP_UPDATE_BATCH_SIZE = 10;
 const timers = new Map();
 const groupLog = new Collection('group_chat_log', {});
+const antiRoleChanges = new Collection('group_anti_role_changes', {});
 
 function botJids(ctx) {
   return toArray(ctx.botJids).filter(Boolean).map(String);
@@ -29,7 +31,7 @@ const pictureSetCommands = ['gcicon', 'seticon', 'setppgc', 'setppgroup', 'setgc
 const pictureGetCommands = ['getgcpp', 'gcpic', 'grouppic', 'gcphoto'];
 const requestedCommands = [
   'creategroup', 'newgroup', 'gcreate',
-  'tagall', 'tag', 'mentionall', 'hidetag', 'htag', 'silent', 'tagadmins', 'tagadmin', 'mentionadmins', 'totag', 'pingtag', 'membertag', 'mtag',
+  'tagall', 'tag', 'mentionall', 'hidetag', 'htag', 'silent', 'tagadmins', 'tagadmin', 'mentionadmins', 'totag', 'pingtag', 'membertag', 'mtag', 'setmembertag',
   'antitagadmin', 'antitagadminon', 'antitagadminoff',
   'gcicon', 'seticon', 'getgcpp', 'gcpic', 'grouppic', 'gcphoto', 'removeicon', 'setname', 'setdesc', 'desc', 'groupdesc', 'setdescription', 'setgcname', 'setsubject', 'setppgc', 'setppgroup', 'setgcprofile',
   'close', 'open', 'editinfo', 'lockgroup', 'unlockgroup', 'mute', 'unmute',
@@ -37,10 +39,14 @@ const requestedCommands = [
   'add', 'kick', 'kickpick', 'remove', 'kickall', 'demote', 'demotepick', 'dismiss', 'promote', 'promot', 'promotepick',
   'approveall', 'rejectall', 'approve', 'reject',
   'listactive', 'active', 'activeusers', 'listinactive', 'inactive', 'inactiveusers', 'lurkers', 'kickinactive', 'purgeinactive', 'removeinactive',
-  'groupinfo', 'groupid', 'gcid', 'gclist', 'grouplist', 'listgc', 'memberlist', 'members', 'groupmembers', 'groupstats', 'gcstats', 'gstats', 'chatstats', 'leaderboard', 'topactive',
+  'groupinfo', 'groupid', 'gcid', 'gclist', 'grouplist', 'listgc', 'memberlist', 'members', 'groupmembers', 'gcbackup', 'groupbackup', 'backupgc', 'exportgc', 'vcf', 'vcard', 'groupstats', 'gcstats', 'gstats', 'chatstats', 'leaderboard', 'topactive',
+  'listonline', 'online', 'whoonline',
   'birthday', 'bday', 'birthdays',
   'warn', 'warning', 'unwarn', 'unwarning',
-  'welcome', 'goodbye', 'setwelcome', 'setevents', 'welcometoggle',
+  'welcome', 'goodbye', 'setwelcome', 'setevents', 'welcometoggle', 'welcomeimg', 'welcomecard',
+  'pinchat', 'pinmsg', 'username', 'getusername', 'resolveusername',
+  'anti-promote', 'anti-demote', 'antipromote', 'antidemote',
+  'antibot', 'antidelete', 'antidel',
   'antilink', 'antilinkgc', 'antigrouplink', 'antitag', 'antitagadmin', 'antimentionGC', 'antimention', 'antimentiongroup', 'antibadword', 'addbadword', 'antisticker', 'nostic', 'nosticker', 'antispam', 'antiviewonce', 'antivo', 'antiview',
   'timer', 'countdown', 'poll', 'vote', 'afk', 'broadcast', 'announce', 'say', 'sayme', 'repeat', 'left', 'leave', 'join', 'j', 'joingc', 'delete', 'groupmenu', 'groupactions', 'groupsettings', 'disp-1', 'disp-7', 'disp-90', 'disp-off', 'roast', 'tagaway',
 ];
@@ -100,6 +106,23 @@ function participantJid(participant) {
   return participant?.id || participant?.jid || participant?.phoneNumber || participant?.lid || null;
 }
 
+function escapeVCard(value) {
+  return String(value || '').replace(/\\/g, '\\\\').replace(/\r?\n/g, '\\n').replace(/([,;])/g, '\\$1');
+}
+
+function escapeXml(value) {
+  return String(value || '').replace(/[\u0000-\u001f]/g, ' ')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+}
+
+async function renderWelcomeCard(groupName, memberNames) {
+  const group = escapeXml(String(groupName || 'the group').slice(0, 60));
+  const names = escapeXml(String(memberNames || 'New member').slice(0, 90));
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="900" height="420" viewBox="0 0 900 420"><defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#13243a"/><stop offset="1" stop-color="#176b68"/></linearGradient></defs><rect width="900" height="420" rx="36" fill="url(#bg)"/><circle cx="760" cy="80" r="130" fill="#ffffff" opacity=".08"/><circle cx="110" cy="400" r="170" fill="#ffffff" opacity=".06"/><text x="64" y="130" fill="#a8f0d7" font-size="32" font-family="Arial,sans-serif" font-weight="700">WELCOME</text><text x="64" y="220" fill="#ffffff" font-size="48" font-family="Arial,sans-serif" font-weight="700">${names}</text><text x="64" y="290" fill="#d9e7f2" font-size="30" font-family="Arial,sans-serif">to ${group}</text><text x="64" y="365" fill="#a8f0d7" font-size="22" font-family="Arial,sans-serif">Nick AI · Community</text></svg>`;
+  return sharp(Buffer.from(svg, 'utf8')).png().toBuffer();
+}
+
 function mentionData(participants) {
   const entries = [];
   for (const participant of participants || []) {
@@ -143,6 +166,7 @@ function helpText() {
     'Group changes require a group admin (or Nick’s owner); Nick must also be a group admin for WhatsApp changes.',
     '',
     `• ${p('tagall text')} / ${p('hidetag text')}`,
+    `• ${p('setmembertag label')} — set Nick’s tag in this group`,
     `• ${p('groupinfo')}, ${p('members')}, ${p('groupstats')}`,
     `• ${p('gcname name')}, ${p('gcdesc text')}, ${p('gcpp')}`,
     `• ${p('close')} / ${p('open')}, ${p('lockgroup')} / ${p('unlockgroup')}`,
@@ -421,6 +445,21 @@ async function route(ctx, input) {
     if (!ctx.isGroup) return { handled: true, text: 'This command only works inside a WhatsApp group.' };
     return { handled: true, text: 'WhatsApp does not provide a reliable group-wide online roster to bots, so I cannot list members as online.' };
   }
+  if (name === 'setmembertag') {
+    const denial = requireGroupMember(ctx);
+    if (denial) return { handled: true, text: denial };
+    if (!tail) return { handled: true, text: 'Usage: setmembertag <label> (maximum 30 characters).' };
+    if ([...tail].length > 30) return { handled: true, text: 'Member tags are limited to 30 characters.' };
+    if (typeof ctx.sock.updateMemberLabel !== 'function') {
+      return { handled: true, text: 'This Baileys version does not support WhatsApp group member tags.' };
+    }
+    try {
+      await ctx.sock.updateMemberLabel(ctx.chatId, tail);
+      return { handled: true, text: `✅ Nick’s member tag in this group is now “${tail}”.` };
+    } catch (e) {
+      return { handled: true, text: `Could not set Nick’s group member tag: ${e.message}` };
+    }
+  }
   if (['leaderboard'].includes(name) && /^schedule\b/i.test(tail)) return { handled: false };
 
   if (name === 'invite' || ['link', 'getlink', 'invitelink', 'linkgc'].includes(name)) {
@@ -454,6 +493,122 @@ async function route(ctx, input) {
     if (typeof ctx.sock.removeProfilePicture !== 'function') return { handled: true, text: 'This WhatsApp client does not expose a safe group-photo removal API.' };
     try { await ctx.sock.removeProfilePicture(ctx.chatId); return { handled: true, text: '✅ Group photo removed.' }; }
     catch (e) { return { handled: true, text: `Could not remove the group photo: ${e.message}` }; }
+  }
+  if (['pinchat', 'pinmsg'].includes(name)) {
+    const denial = requireGroup(ctx, true);
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
+    const quotedKey = ctx.quotedMessageKey;
+    if (!quotedKey?.id) return { handled: true, text: `Reply to a message with \`${name}\` to pin it for 24 hours. Both aliases pin the replied-to message.` };
+    try {
+      await ctx.sock.sendMessage(ctx.chatId, { pin: quotedKey, type: 1, time: 24 * 60 * 60 });
+      return { handled: true, text: '📌 Replied-to message pinned for 24 hours.' };
+    } catch (e) {
+      return { handled: true, text: `Could not pin that message: ${e.message}` };
+    }
+  }
+  if (['gcbackup', 'groupbackup', 'backupgc', 'exportgc'].includes(name)) {
+    const denial = requireGroup(ctx, false);
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
+    if (!ctx.senderJid) return { handled: true, text: 'Could not identify the requesting group admin for a private backup.' };
+    try {
+      const meta = await metadata(ctx);
+      const currentSettings = moderation.getSettings(ctx.chatId);
+      const backupSettings = {};
+      for (const key of [
+        'welcome', 'goodbye', 'antilink', 'antilinkKick', 'antigrouplink', 'antitag',
+        'antitagadmin', 'antibadword', 'antisticker', 'antiflood', 'antiviewonce',
+        'antibot', 'antidelete',
+      ]) {
+        if (typeof currentSettings[key] === 'boolean') backupSettings[key] = currentSettings[key];
+      }
+      for (const key of ['welcomeMessage', 'goodbyeMessage']) {
+        if (typeof currentSettings[key] === 'string') backupSettings[key] = currentSettings[key].slice(0, 500);
+      }
+      const participants = Array.isArray(meta.participants) ? meta.participants.slice(0, 1000) : [];
+      const backup = {
+        formatVersion: 1,
+        exportedAt: new Date().toISOString(),
+        group: {
+          name: String(meta.subject || 'Group').slice(0, 150),
+          description: String(meta.desc || meta.description || '').slice(0, 1500),
+        },
+        settings: backupSettings,
+        members: participants.map((participant) => ({
+          name: displayName(participant).slice(0, 100),
+          role: isParticipantAdmin(participant) ? 'admin' : 'member',
+        })),
+        membersTruncated: (meta.participants || []).length > participants.length,
+      };
+      const content = Buffer.from(`${JSON.stringify(backup, null, 2)}\n`, 'utf8');
+      if (content.length > 300 * 1024) return { handled: true, text: 'This group backup exceeds the 300 KB size limit.' };
+      const groupName = String(meta.subject || 'group').replace(/[^\w.-]+/g, '_').slice(0, 40) || 'group';
+      await ctx.sock.sendMessage(ctx.senderJid, {
+        document: content,
+        mimetype: 'application/json',
+        fileName: `${groupName}_backup.json`,
+        caption: 'Group settings and member/admin list only; no messages, media, or phone numbers are included.',
+      });
+      return { handled: true, text: '📦 Group backup sent privately to you (settings and member/admin names only).' };
+    } catch (e) {
+      return { handled: true, text: `Could not create or send the group backup: ${e.message}` };
+    }
+  }
+  if (['vcf', 'vcard'].includes(name)) {
+    const denial = requireGroup(ctx, false);
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
+    try {
+      const meta = await metadata(ctx);
+      const map = jidResolver.buildMap(ctx.sock, { key: {} }, meta);
+      const contacts = new Map();
+      for (const participant of (meta.participants || []).slice(0, 1000)) {
+        const jid = participantJid(participant);
+        const resolved = jid ? jidResolver.resolve(String(jid), map) || String(jid) : '';
+        const phone = (numFromJid(resolved) || numFromJid(participant?.phoneNumber)).replace(/\D/g, '');
+        if (!/^\d{6,20}$/.test(phone) || contacts.has(phone)) continue;
+        contacts.set(phone, displayName(participant));
+      }
+      if (!contacts.size) return { handled: true, text: 'No group member phone numbers were available to export.' };
+      const lines = [];
+      for (const [phone, name] of contacts) {
+        lines.push('BEGIN:VCARD', 'VERSION:3.0', `FN:${escapeVCard(name)}`, `TEL;TYPE=CELL:+${phone}`, 'END:VCARD');
+      }
+      const groupName = String(meta.subject || 'group').replace(/[^\w.-]+/g, '_').slice(0, 40) || 'group';
+      await ctx.sock.sendMessage(ctx.chatId, {
+        document: Buffer.from(`${lines.join('\r\n')}\r\n`, 'utf8'),
+        mimetype: 'text/vcard',
+        fileName: `${groupName}_contacts.vcf`,
+        caption: `📇 ${contacts.size} group contacts`,
+      });
+      return { handled: true, text: null };
+    } catch (e) {
+      return { handled: true, text: `Could not export group contacts: ${e.message}` };
+    }
+  }
+  if (['username', 'getusername', 'resolveusername'].includes(name)) {
+    if (!ctx.isGroup) return { handled: true, text: 'Username lookup is limited to members of the current group.' };
+    try {
+      const meta = await metadata(ctx);
+      const participants = meta.participants || [];
+      if (name === 'resolveusername') {
+        const requested = tail.replace(/^@/, '').trim();
+        if (!/^[A-Za-z0-9._-]{1,60}$/.test(requested)) {
+          return { handled: true, text: 'Usage: resolveusername <username> (searches current group members only).' };
+        }
+        const found = participants.find((participant) => String(participant.username || '').replace(/^@/, '').toLowerCase() === requested.toLowerCase());
+        return { handled: true, text: found ? `@${requested} is ${displayName(found)} in this group.` : `@${requested} was not found among this group’s members.` };
+      }
+      const target = ctx.mentions?.[0] || ctx.quotedParticipant || ctx.senderJid;
+      const wanted = numFromJid(target);
+      const participant = participants.find((member) => {
+        const identities = [member?.id, member?.jid, member?.lid, member?.phoneNumber].filter(Boolean).map(String);
+        return identities.some((identity) => identity === String(target) || (wanted && numFromJid(identity) === wanted));
+      });
+      if (!participant) return { handled: true, text: 'That user is not in this group.' };
+      const username = String(participant.username || '').replace(/^@/, '');
+      return { handled: true, text: username ? `${displayName(participant)}’s WhatsApp username is @${username}.` : 'WhatsApp did not provide a username for that member.' };
+    } catch (e) {
+      return { handled: true, text: `Could not read group usernames: ${e.message}` };
+    }
   }
   if (['groupinfo', 'groupid', 'gcid', 'groupstats', 'gcstats', 'gstats'].includes(name)) {
     const denial = requireGroupMember(ctx);
@@ -520,6 +675,20 @@ async function route(ctx, input) {
   if (['kickall', 'kickinactive', 'purgeinactive', 'removeinactive'].includes(name)) return handleBulkKick(ctx, name, tail);
   if (name === 'kick' && /^all(?:\s+confirm)?$/i.test(tail)) return handleKickAll(ctx);
 
+  if (['anti-promote', 'antipromote', 'anti-demote', 'antidemote'].includes(name)) {
+    const denial = requireGroup(ctx, true);
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
+    const action = ['anti-promote', 'antipromote'].includes(name) ? 'promote' : 'demote';
+    const current = antiRoleChanges.get(ctx.chatId, {}) || {};
+    if (!tail || /^status$/i.test(tail)) {
+      return { handled: true, text: `Anti-${action} protection is ${current[action] ? 'ON' : 'OFF'} for this group.` };
+    }
+    if (!/^(?:on|off)$/i.test(tail)) return { handled: true, text: `Usage: ${name} on|off|status` };
+    const enabled = /^on$/i.test(tail);
+    antiRoleChanges.set(ctx.chatId, { ...current, [action]: enabled });
+    return { handled: true, text: `✅ Anti-${action} protection is now ${enabled ? 'ON' : 'OFF'}; any reversed role change will be restored.` };
+  }
+
   if (name === 'add') {
     const denial = requireGroup(ctx, true);
     if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
@@ -581,6 +750,7 @@ async function route(ctx, input) {
     antitag: 'antitag', antimentiongc: 'antitag', antimention: 'antitag', antimentiongroup: 'antitag', antitagadmin: 'antitagadmin', antitagadminon: 'antitagadmin', antitagadminoff: 'antitagadmin',
     antibadword: 'antibadword', antisticker: 'antisticker', nostic: 'antisticker', nosticker: 'antisticker',
     antispam: 'antiflood', antiviewonce: 'antiviewonce', antivo: 'antiviewonce', antiview: 'antiviewonce',
+    antibot: 'antibot', antidelete: 'antidelete', antidel: 'antidelete',
   };
   if (name === 'antilink' && /^kick(?:\s+(?:on|off|enable|disable))?$/i.test(tail)) {
     const denial = requireGroup(ctx, false);
@@ -608,7 +778,10 @@ async function route(ctx, input) {
     const action = forced === null ? tail.toLowerCase() : (forced ? 'on' : 'off');
     if (!action) {
       const value = !!moderation.getSettings(ctx.chatId)[key];
-      return { handled: true, text: `🛡️ ${key} is ${value ? 'ON' : 'OFF'}. Use ${name} on/off to change it.` };
+      const enforcementNote = ['antibot', 'antidelete'].includes(key)
+        ? ' This setting is stored, but automatic enforcement is not available in this build.'
+        : '';
+      return { handled: true, text: `🛡️ ${key} is ${value ? 'ON' : 'OFF'}. Use ${name} on/off to change it.${enforcementNote}` };
     }
     if (!/^(?:on|off|enable|disable)$/i.test(action)) return { handled: true, text: `Use ${name} on or ${name} off.` };
     const enabled = /^(?:on|enable)$/i.test(action);
@@ -621,7 +794,10 @@ async function route(ctx, input) {
       [key]: enabled,
       ...(key === 'antilink' && !enabled ? { antilinkKick: false } : {}),
     });
-    return { handled: true, text: `🛡️ ${key} is now *${enabled ? 'ON' : 'OFF'}* in this group.` };
+    const enforcementNote = ['antibot', 'antidelete'].includes(key)
+      ? ' The setting is stored, but automatic enforcement is not available in this build.'
+      : '';
+    return { handled: true, text: `🛡️ ${key} is now *${enabled ? 'ON' : 'OFF'}* in this group.${enforcementNote}` };
   }
   if (name === 'addbadword') {
     const denial = requireGroup(ctx, false);
@@ -666,6 +842,23 @@ async function route(ctx, input) {
       else await groupAdmin.setMuted(ctx.sock, ctx.chatId, close);
       return { handled: true, text: infoLock ? `🔒 Group info edits ${locked ? 'locked' : 'unlocked'}.` : `🔒 Group chat ${close ? 'closed to non-admin messages' : 'reopened'}.` };
     } catch (e) { return { handled: true, text: `WhatsApp could not change the setting: ${e.message}` }; }
+  }
+  if (['welcomeimg', 'welcomecard'].includes(name)) {
+    const denial = requireGroup(ctx, true);
+    if (denial) return denial === groupControl.SILENT_DENIAL ? { handled: true } : { handled: true, text: denial };
+    const settings = moderation.getSettings(ctx.chatId);
+    if (!/^(?:on|off|status)?$/i.test(tail)) return { handled: true, text: 'Use welcomeimg on/off/status.' };
+    if (!tail || /^status$/i.test(tail)) {
+      return { handled: true, text: `Welcome cards are ${settings.welcomeCard ? 'ON' : 'OFF'}. Use welcomeimg on/off.` };
+    }
+    const enabled = /^on$/i.test(tail);
+    moderation.updateSettings(ctx.chatId, {
+      welcomeCard: enabled,
+      ...(enabled ? { welcome: true } : {}),
+    });
+    return { handled: true, text: enabled
+      ? '✅ Welcome cards enabled. New members will receive a generated card and the group welcome message.'
+      : '✅ Welcome cards disabled.' };
   }
   if (['welcome', 'goodbye', 'setwelcome', 'setevents', 'welcometoggle'].includes(name)) {
     const denial = requireGroup(ctx, true);
@@ -758,6 +951,21 @@ async function handleParticipantUpdate(sock, event) {
   const groupId = event?.id;
   if (!groupId || !String(groupId).endsWith('@g.us')) return;
   const action = String(event.action || '').toLowerCase();
+  if (action === 'promote' || action === 'demote') {
+    const settings = antiRoleChanges.get(groupId, {}) || {};
+    const protectedAction = action === 'promote' ? 'promote' : 'demote';
+    if (!settings[protectedAction]) return;
+    const reversal = action === 'promote' ? 'demote' : 'promote';
+    const participants = event.participants || [];
+    if (!participants.length) return;
+    try {
+      await sock.groupParticipantsUpdate(groupId, participants, reversal);
+      logger.info({ groupId, action, participants: participants.length }, 'anti-role-change reverted role change');
+    } catch (e) {
+      logger.warn({ err: e.message, groupId, action }, 'failed to revert role change');
+    }
+    return;
+  }
   if (!['add', 'remove', 'leave'].includes(action)) return;
   const settings = moderation.getSettings(groupId);
   const enabled = action === 'add' ? settings.welcome : settings.goodbye;
@@ -772,6 +980,24 @@ async function handleParticipantUpdate(sock, event) {
   const text = template
     ? template.replace(/\{name\}/gi, names).replace(/\{group\}/gi, String(meta?.subject || 'the group'))
     : action === 'add' ? `Welcome ${names} to ${meta?.subject || 'the group'}!` : `${names} left ${meta?.subject || 'the group'}.`;
+  if (action === 'add' && settings.welcomeCard) {
+    try {
+      const memberNames = mentions.map((jid) => {
+        const participant = (meta?.participants || []).find((entry) => numFromJid(participantJid(entry)) === numFromJid(jid));
+        return displayName(participant || { id: jid });
+      }).join(', ');
+      const image = await renderWelcomeCard(meta?.subject || 'the group', memberNames);
+      await sock.sendMessage(groupId, {
+        image,
+        mimetype: 'image/png',
+        caption: text.slice(0, 1000),
+        mentions,
+      });
+      return;
+    } catch (e) {
+      logger.warn({ err: e.message, label }, 'welcome card render/send failed; sending text fallback');
+    }
+  }
   try { await sock.sendMessage(groupId, { text: text.slice(0, 1000), mentions }); }
   catch (e) { logger.warn({ err: e.message, label }, 'group welcome/goodbye message failed'); }
 }
