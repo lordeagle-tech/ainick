@@ -48,6 +48,7 @@ const { Collection, flushAllSync } = require('../db');
 const { numFromJid, toArray, isGroupJid, fmtCurrency, isGroupStatusMentionMessage, isGroupStatusPost, looksLikeStatusPromo, phonesFromMessageType, timeAgo } = require('../utils/helpers');
 const jidResolver = require('../utils/jidResolver');
 const { getActiveProvider, setActiveProvider, listProviders } = require('../ai/client');
+const { createReplyGuard, REPLY_UNAVAILABLE } = require('../ai/replyGuard');
 const memory = require('./memory');
 const { buildSystemPrompt, withPersona, personalas } = require('../ai/persona');
 const aiTools = require('../ai/tools');
@@ -2683,6 +2684,18 @@ User language preference: ${userLang}. Reply in that language when reasonable.`)
       const userMessage = imageDataUri ? `[image] ${cleanText}`.trim() : cleanText;
       // The entire read -> generate -> write cycle is scoped to this exact user/chat pair.
       // This prevents cross-user context leakage and prevents rapid messages from racing.
+      const recordAgentReply = (result) => {
+        const checked = createReplyGuard(systemWithLang)(result);
+        const reply = checked || (typeof result === 'string' && result.trim() ? REPLY_UNAVAILABLE : '');
+        memory.pushScoped(jid, memoryUserId, 'user', userMessage);
+        memory.updateUserContext(memoryUserId, jid, userMessage, 'user', senderIdentity);
+        if (checked && checked !== REPLY_UNAVAILABLE) {
+          memory.pushScoped(jid, memoryUserId, 'assistant', checked);
+          memory.updateUserContext(memoryUserId, jid, checked, 'assistant', senderIdentity);
+        }
+        return reply;
+      };
+
       let answer;
       try {
       answer = await runAgentQueued(memoryScope, async () => {
@@ -2737,24 +2750,8 @@ User language preference: ${userLang}. Reply in that language when reasonable.`)
           || commandPlugins.isExplicitCommand(cleanText) || !!systemEditBoost || askedForDetail;
         const chatBrevityBoost = isDetailTurn ? '' : '\n\nNORMAL CHAT BREVITY (this turn): Reply in 1-3 short sentences. No headings, no bullet lists, no paragraphs. Give the best-guess answer first; do not ask a menu of clarifying questions for short/ambiguous messages. Never end with generic filler like "let me know so I can help". Be warm or flirty if the vibe calls for it, but stay tight. Long answers are only for explicit detail requests, investigations, or real tasks.';
         systemWithLang = (typeof systemWithLang === 'string' ? systemWithLang : system) + (systemEditBoost || '') + trainBlock + chatBrevityBoost;
-        let result = await aiClient.runAgent({ system: systemWithLang, history, userText, toolCtx });
-
-        // Final safety net: never let raw tool/function JSON leak into WhatsApp chat
-        if (typeof result === 'string' && (/^\s*\{\s*"type"\s*:\s*"function"/i.test(result) || /"name"\s*:\s*"(analyze_zip|build_|generate_|fix_zip|send_)/i.test(result))) {
-          logger.warn({ preview: result.slice(0, 100) }, 'router: stripped leaked tool JSON from answer');
-          result = "Done — something glitched in the tool output. Try asking again.";
-        }
-
-        // Persist before releasing this user's queue so the next rapid message sees the
-        // newly generated turn. No other user's queue can read this scope.
-        memory.pushScoped(jid, memoryUserId, 'user', userMessage);
-        memory.pushScoped(jid, memoryUserId, 'assistant', result);
-        memory.updateUserContext(memoryUserId, jid, userMessage, 'user', senderIdentity);
-        memory.updateUserContext(memoryUserId, jid, result, 'assistant', senderIdentity);
-        // Report errors/explanations inline if the model included them
-        // A short response is still a real response.  The old length gate
-        // replaced useful replies such as "yes" with repetitive "Done. ✅".
-        return String(result || '').trim();
+        const result = await aiClient.runAgent({ system: systemWithLang, history, userText, toolCtx });
+        return recordAgentReply(result);
       });
       } catch (agentErr) {
         let activeProvider = null;
@@ -2770,29 +2767,23 @@ User language preference: ${userLang}. Reply in that language when reasonable.`)
         }, 'agent failed — recovering without ghosting');
         const isTimeout = agentErr.message && /timed out/i.test(agentErr.message);
         if (isTimeout) {
-          // Smart timeout handling: if the task looks parallelizable, retry with sub-agents
+          // Retry once when a longer task timed out.
           const _ut = typeof userText === 'string' ? userText : (Array.isArray(userText) ? userText.map((x) => (typeof x === 'string' ? x : (x?.text || ''))).join(' ') : String(userText || ''));
           const looksParallel = /\b(fix|build|deploy|clone|scan|analyze|research|compare|test)\b/i.test(_ut)
             || _ut.split(/\s+/).filter(Boolean).length > 5;
           if (looksParallel) {
-            logger.info({ timeout: true, userText }, 'router: timeout detected — will retry with sub-agents');
-            answer = `⏱️ That timed out. Splitting into parallel agents and retrying...`;
-            // Re-run without the timeout constraint, letting sub-agents handle it
+            logger.info('agent timed out; retrying the user request');
             try {
               const result2 = await runAgentQueued(memoryScope, async () => {
                 const h2 = memory.getScopedForPrompt(jid, memoryUserId);
                 toolCtx.history = h2;
-                // Override timeout to 0 (unlimited) and let sub-agent logic handle it
-                const r = await aiClient.runAgent({ system: (typeof systemWithLang === 'string' && systemWithLang) ? systemWithLang : (system || 'You are Broken.'), history: h2, userText, toolCtx, maxSteps: 40 });
-                memory.pushScoped(jid, memoryUserId, 'user', userMessage);
-                memory.pushScoped(jid, memoryUserId, 'assistant', r);
-                memory.updateUserContext(memoryUserId, jid, userMessage, 'user', senderIdentity);
-                memory.updateUserContext(memoryUserId, jid, r, 'assistant', senderIdentity);
-                return r;
+                const result = await aiClient.runAgent({ system: systemWithLang || system, history: h2, userText, toolCtx });
+                return recordAgentReply(result);
               });
               answer = result2;
             } catch (e2) {
-              answer = `⚠️ Still stuck after retry: ${e2.message?.slice(0, 120)}`;
+              logger.warn({ code: e2?.code, status: e2?.response?.status }, 'agent timeout retry failed');
+              answer = REPLY_UNAVAILABLE;
             }
           } else {
             answer = "⏱️ That took too long. Try breaking it into smaller steps or say it again.";
@@ -2836,16 +2827,7 @@ User language preference: ${userLang}. Reply in that language when reasonable.`)
       } catch {}
     }
 
-    // Never leak tool XML/JSON into WhatsApp
-      answer = String(answer || '')
-        .replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '')
-        .replace(/<tool_call>[\s\S]*$/gi, '')
-        .replace(/<function\s*=\s*[^>]+>[\s\S]*?<\/function>/gi, '')
-        .replace(/<function\s*=\s*[^>]+>[\s\S]*$/gi, '')
-        .replace(/<parameter\s*=\s*[^>]+>[\s\S]*?<\/parameter>/gi, '')
-        .replace(/\{\s*"type"\s*:\s*"function"[\s\S]*?\}/gi, '')
-        .replace(/\n{3,}/g, '\n\n')
-        .trim();
+      answer = createReplyGuard(systemWithLang)(answer);
       if (!answer) return;
 
       // If the user spoke via a voice note / audio, reply with a voice note (UK female voice).
@@ -2915,11 +2897,9 @@ User language preference: ${userLang}. Reply in that language when reasonable.`)
           await sendText(jid, `⏳ That took a bit too long. Try again — or keep it simpler if it's a big request.`);
         } catch {}
       } else if (isEmpty) {
-        // Auto-fallback already tried Agnes; only nudge once, briefly
         try {
-          await sendText(jid, `⏳ One sec — retrying…`);
+          await sendText(jid, REPLY_UNAVAILABLE);
         } catch {}
-        // Silent auto-retry once with force Agnes path is handled in client; avoid long error spam
       } else if (is400) {
         try {
           await sendText(jid, `⚠️ Request bounced. Already retried. Try again in a moment.`);
@@ -2937,21 +2917,9 @@ User language preference: ${userLang}. Reply in that language when reasonable.`)
           await sendText(jid, `⚠️ Model hiccup on tools. Retrying should be fine — send again.`);
         } catch {}
       } else if (!soft) {
-        // Useful hint + short fingerprint so we stop guessing in the dark.
-        const short = String(errMsg || 'unknown').replace(/\s+/g, ' ').slice(0, 140);
-        const hint =
-          /No API key configured|api key|401|unauthorized|invalid.?key|authentication|Bearer/i.test(errMsg)
-            ? `⚠️ AI auth failed. Set *AGNES_API_KEY* (main) and/or *APMIX_API_KEY* (coding) in panel env, restart. Owner: *model status*\n\`${short}\``
-            : /empty response|422|no choices|blank content/i.test(errMsg)
-              ? `⚠️ Model returned empty. Resend or owner: *model status*\n\`${short}\``
-              : /403|404|model.?not.?found|does not exist|not available/i.test(errMsg)
-                ? `⚠️ Model rejected. Owner: *model status* — check AGNES/APMIX model names.\n\`${short}\``
-                : /ECONNREFUSED|ENOTFOUND|certificate|SSL|network/i.test(errMsg)
-                  ? `⚠️ Network to AI provider failed.\n\`${short}\``
-                  : `⚠️ Something glitched on my side. Try again in a sec.\n\`${short}\``;
-        try { await sendText(jid, hint); } catch {}
+        try { await sendText(jid, REPLY_UNAVAILABLE); } catch {}
       }
-      await notifyOwnerError(`⚠️ *Error report*\nChat: ${jid}\nError: ${e.message}\n\n\`\`\`${String(e.stack || '').slice(0, 600)}\`\`\``);
+      await notifyOwnerError(`⚠️ Nick could not finish processing a message in ${jid}. Check the server logs for details.`);
     } finally {
       await typing(jid, false);
       if (processingReactionPromise) {
@@ -2965,7 +2933,7 @@ User language preference: ${userLang}. Reply in that language when reasonable.`)
       try {
         logger.error({ err: outerErr?.message, stack: outerErr?.stack }, 'handleIncoming crash');
         // Do not message the group for every internal crash — log + rate-limited owner DM only
-        await notifyOwnerError(`⚠️ Handler crash: ${outerErr?.message}\n${String(outerErr?.stack || '').slice(0, 500)}`);
+        await notifyOwnerError('⚠️ Nick hit an unexpected message-handling error. Check the server logs for details.');
       } catch {}
     }
   }

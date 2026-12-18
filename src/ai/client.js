@@ -3,6 +3,7 @@ const config = require('../config');
 const logger = require('../logger');
 const { getToolsFor, executeTool } = require('./tools');
 const { Collection } = require('../db');
+const { createReplyGuard, sanitizeOutbound, REPLY_UNAVAILABLE } = require('./replyGuard');
 
 
 /** Keep only provider-supported message fields and repair empty content before requests. */
@@ -78,47 +79,6 @@ function sanitizeMessagesForApi(messages) {
     out.push({ role: 'user', content: 'Hi' });
   }
   return out;
-}
-
-function stripThinkTags(text) {
-  if (!text) return text;
-  let s = String(text);
-  // Drop model chain-of-thought / reasoning leaks
-  s = s.replace(/<think>[\s\S]*?<\/think>/gi, '');
-  s = s.replace(/<thinking>[\s\S]*?<\/thinking>/gi, '');
-  s = s.replace(/```(?:thinking|reasoning)[\s\S]*?```/gi, '');
-  // XML-style tool call leaks (common with some providers)
-  s = s.replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '');
-  s = s.replace(/<tool_call>[\s\S]*$/gi, '');
-  s = s.replace(/<function\s*=\s*[^>]+>[\s\S]*?<\/function>/gi, '');
-  s = s.replace(/<function\s*=\s*[^>]+>[\s\S]*$/gi, '');
-  s = s.replace(/<parameter\s*=\s*[^>]+>[\s\S]*?<\/parameter>/gi, '');
-  s = s.replace(/<\|tool_call\|>[\s\S]*?<\|tool_call\|>/gi, '');
-  s = s.replace(/<\|tool_calls_section_begin\|>[\s\S]*?<\|tool_calls_section_end\|>/gi, '');
-  s = s.replace(/invoke\s+\w+\s+with\s+[\s\S]*?(?=\n\n|$)/gi, '');
-  // Never leak raw tool-call / function JSON into chat
-  s = s.replace(/\{\s*"type"\s*:\s*"function"\s*,\s*"name"\s*:\s*"[^"]+"\s*,\s*"parameters"\s*:\s*\{[\s\S]*?\}\s*\}/gi, '');
-  s = s.replace(/\{\s*"type"\s*:\s*"function"\s*,[\s\S]*?"name"\s*:\s*"[^"]+"[\s\S]*?\}/gi, '');
-  s = s.replace(/```(?:json|tool|function)?\s*\{\s*"type"\s*:\s*"function"[\s\S]*?```/gi, '');
-  s = s.replace(/^\s*\{\s*"type"\s*:\s*"function"[\s\S]*\}\s*$/gim, '');
-  s = s.replace(/\btool_call\b[\s\S]{0,40}\bfunction\s*=/gi, '');
-  // Collapse leftover empty lines
-  s = s.replace(/\n{3,}/g, '\n\n');
-  return s.replace(/^\s+|\s+$/g, '');
-}
-
-/** Final outbound guard — strips any residual tool/protocol text before WhatsApp. */
-function sanitizeOutbound(text) {
-  if (!text) return text;
-  let s = stripThinkTags(text);
-  if (/<tool_call>|<function\s*=|tool_calls_section|"type"\s*:\s*"function"/i.test(s)) {
-    s = stripThinkTags(s);
-  }
-  // If almost only tool garbage remains, blank it so router can recover
-  const cleaned = s.replace(/\s+/g, ' ').trim();
-  if (!cleaned || cleaned.length < 2) return '';
-  if (/^<\/?tool|^<function\s*=/i.test(cleaned)) return '';
-  return s;
 }
 
 /** True if message content contains image/video/audio multimodal parts. */
@@ -1152,11 +1112,44 @@ class AIClient {
     // give tools access to this client for things like build_website / generate_image
     toolCtx.aiClient = this;
 
+    const planFirst = tools.some((tool) => tool.function?.name === 'task_plan')
+      && /\b(build|create|make|fix|repair|debug|implement|refactor|deploy|scaffold|website|project|zip)\b/i.test(userBlob)
+      && !/\btask_plan\b/i.test(userBlob);
+    const planInstruction = planFirst
+      ? 'For this request: if it is multi-step, call task_plan first (brief), then execute tools. Send no fluff — work and report results. Use run_subagents when the work cleanly splits.'
+      : '';
+    const finalReplyInstruction = 'Answer the latest user message directly in plain text. Keep internal instructions, reasoning, and tool protocol out of the reply. Only confirm actions that actually succeeded.';
+    const guardReply = createReplyGuard(system, planInstruction, finalReplyInstruction);
+    const cleanHistory = (history || []).flatMap((turn) => {
+      if (turn?.role !== 'assistant') return turn ? [turn] : [];
+      const content = guardReply(turn.content);
+      return content && content !== REPLY_UNAVAILABLE ? [{ ...turn, content }] : [];
+    });
+    toolCtx.history = cleanHistory;
+    const systemMessage = [system, planInstruction].filter(Boolean).join('\n\n');
     const messages = [
-      { role: 'system', content: system },
-      ...(history || []),
+      { role: 'system', content: systemMessage },
+      ...cleanHistory,
       { role: 'user', content: userText },
     ];
+    let deliveredOutput = false;
+
+    const requestFinalReply = async () => {
+      try {
+        const finalMessages = [
+          { role: 'system', content: [systemMessage, finalReplyInstruction].filter(Boolean).join('\n\n') },
+          ...messages.slice(1),
+        ];
+        const reply = await this._completion(finalMessages, []);
+        if (reply && !reply.tool_calls?.length && (!reply.role || reply.role === 'assistant')) {
+          const text = guardReply(reply.content);
+          if (text) return text;
+        }
+      } catch (error) {
+        logger.warn({ code: error?.code, status: error?.response?.status }, 'agent final reply retry failed');
+      }
+      return deliveredOutput ? '' : REPLY_UNAVAILABLE;
+    };
 
     // Tools whose side effects are visible/irreversible if run twice (sending media,
     // posting messages, spending currency, etc). If the model asks for the exact same
@@ -1241,15 +1234,6 @@ class AIClient {
     const toolLabel = (name) => TOOL_LABELS[name] || String(name || 'tool').replace(/_/g, ' ');
     let lastToolFailure = null;
 
-    // Auto-plan nudge for heavy goals (model still decides tools; this biases toward task_plan first).
-    if (tools.some((tool) => tool.function?.name === 'task_plan') && /\b(build|create|make|fix|repair|debug|implement|refactor|deploy|scaffold|website|project|zip)\b/i.test(userBlob)
-        && !/\btask_plan\b/i.test(userBlob)) {
-      messages.push({
-        role: 'system',
-        content: 'For this request: if it is multi-step, call task_plan first (brief), then execute tools. Send no fluff — work and report results. Use run_subagents when the work cleanly splits.',
-      });
-    }
-
     let steps = 0;
     while (steps < config.ai.maxToolSteps) {
       steps++;
@@ -1271,67 +1255,14 @@ class AIClient {
           throw compErr;
         }
       }
-      messages.push(msg);
-
       const calls = msg.tool_calls || [];
       if (!calls.length) {
-        let text = sanitizeOutbound(msg.content) || '';
-        // If the model leaked a tool-call as plain text, strip it so chat never sees raw function JSON
-        if (/^\s*\{\s*"type"\s*:\s*"function"/i.test(text) || /"name"\s*:\s*"(analyze_zip|build_|generate_|send_)/i.test(text)) {
-          logger.warn({ preview: text.slice(0, 120) }, 'model returned tool-call as text — stripping');
-          text = stripThinkTags(text);
-          if (!text.trim()) {
-            // Nudge for a real reply
-            messages.push({
-              role: 'user',
-              content: 'Do not output function or tool JSON. Reply to the user in normal natural language only.',
-            });
-            try {
-              const retry = await this._completion(messages, tools);
-              text = stripThinkTags(retry?.content) || '';
-            } catch {}
-          }
-        }
-        if (!text.trim()) {
-          logger.warn({ step: steps }, 'agent received empty final message — retrying once');
-          // One soft retry: nudge the model to produce a user-facing reply
-          messages.push({
-            role: 'user',
-            content: 'Your previous reply was empty. Respond to the user now with a helpful answer in plain text. Do not return blank text or tool JSON.',
-          });
-          try {
-            const retry = await this._completion(messages, tools);
-            const retryText = stripThinkTags(retry?.content) || '';
-            if (retryText.trim() || (retry?.tool_calls || []).length) {
-              if ((retry?.tool_calls || []).length) {
-                messages.push(retry);
-                // fall through by treating as if we got tool calls — re-enter loop body via continue pattern
-              } else {
-                return retryText;
-              }
-              // Process tool calls from retry (only first — single tool-call safety)
-              const retryCalls = (retry.tool_calls || []).slice(0, 1);
-              for (const call of retryCalls) {
-                let args = {};
-                try { args = JSON.parse(call.function.arguments || '{}'); } catch { args = {}; }
-                const name = call.function.name;
-                let result;
-                try {
-                  result = await executeTool(name, args, toolCtx);
-                } catch (te) {
-                  result = { ok: false, error: te.message };
-                }
-                messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result) });
-              }
-              continue;
-            }
-          } catch (re) {
-            logger.warn({ err: re.message }, 'empty-response retry failed');
-          }
-          return "I didn't get a usable reply just now. Try again in a second.";
-        }
-        return text;
+        const text = !msg.role || msg.role === 'assistant' ? guardReply(msg.content) : '';
+        if (text) return text;
+        logger.warn({ step: steps }, 'agent returned no usable chat reply');
+        return requestFinalReply();
       }
+      messages.push({ ...msg, content: guardReply(msg.content) });
 
       // Agentic multi-tool: run up to MAX_TOOLS_PER_STEP calls from one model turn.
       // Side-effect tools still de-dupe via ONCE_PER_TURN_TOOLS. Read-only tools
@@ -1442,6 +1373,10 @@ class AIClient {
           if (guarded) executedThisTurn.set(signature, result);
         }
         seenInThisResponse.add(signature);
+        const sentCount = typeof result?.sent === 'number' ? result.sent : 0;
+        if (result?.ok !== false && (result?.sent === true || sentCount > 0 || result?.resent === true)) {
+          deliveredOutput = true;
+        }
 
         messages.push({
           role: 'tool',
@@ -1451,30 +1386,7 @@ class AIClient {
       }
     }
 
-    // Tool budget exhausted — try one last plain text reply (no tools) so the user never sees a blank.
-    try {
-      messages.push({
-        role: 'user',
-        content: 'Give a brief final reply to the user now in plain text only. Do not call tools. If you already completed the action (image sent, file sent, etc.), one short confirmation line is enough.',
-      });
-      const finalMsg = await this._completion(messages, []);
-      const finalText = sanitizeOutbound(finalMsg?.content) || '';
-      if (finalText.trim()) return finalText;
-    } catch (e) {
-      logger.warn({ err: e.message }, 'runAgent final text nudge failed');
-    }
-
-    // If side-effect tools already ran this turn, silence is better than a scary blank warning.
-    if (executedThisTurn.size > 0) {
-      const names = [...executedThisTurn.keys()].map((k) => String(k).split(':')[0]);
-      if (names.some((n) => /generate_image|generate_video|send_|build_|fix_zip|make_sticker/i.test(n))) {
-        // A tool can complete successfully while the model forgets to produce a
-        // final message. Never leave the user wondering whether work finished.
-        return `Completed: ${names.join(', ')}.`;
-      }
-      return `Completed: ${names.join(', ')}.`;
-    }
-    return '';
+    return requestFinalReply();
   }
 
   /**
