@@ -683,8 +683,8 @@ async function handleIncoming(msg) {
     // Other bots' messages often tag Nick plus another member, which would otherwise
     // pass the group mention gate and look like a genuine call. Drop known bot accounts
     // and obvious AI-bot signatures before any call/addressing logic runs.
-    const botDisplayName = /\b(?:ai|bot|assistant)\b/i.test(String(msg.pushName || ''));
-    if (knownBot || (botSignature && (botDisplayName || mentionedBot))) {
+    const botDisplayName = /\b(?:ai|bot|assistant|chatgpt|gpt|gemini|claude|copilot|llm)\b/i.test(String(msg.pushName || ''));
+    if (knownBot || (isGroup && !senderIsElevated && (botDisplayName || botSignature))) {
       logger.debug({ jid, sender: String(senderJid).slice(0, 24) }, 'skip other bot message');
       return;
     }
