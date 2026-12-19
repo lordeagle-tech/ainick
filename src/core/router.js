@@ -345,6 +345,7 @@ function stripBotAddress(text, botNameList) {
 }
 
 function makeRouter({ sock, aiClient, senderName }) {
+  const bareCalls = new Map();
   const sender = require('../whatsapp/sender').makeSender(sock);
   const rawSendText = sender.sendText;
   const { sendAudio, sendFile, sendSticker, sendImage, sendVideo, typing, deleteMessage } = sender;
@@ -1431,10 +1432,26 @@ if (/^(self[- ]?fix|fix yourself|health check)$/i.test(rawText) && perms.isOwner
     }
 
     if (isBareCall) {
-      logger.info({ chatType: isGroup ? 'group' : 'dm' }, 'bare bot call received');
-      return sendText(jid, 'I’m here. Ask your question after “Nick”, or send “menu” to see commands.');
+      if (hasAttachedMedia || quotedPayload) {
+        bareCalls.delete(memoryScope);
+        return sendText(jid, 'What would you like me to look at?');
+      }
+
+      const now = Date.now();
+      const previous = bareCalls.get(memoryScope);
+      const startedAt = previous && now - previous.startedAt < 30_000 ? previous.startedAt : now;
+      const count = previous?.startedAt === startedAt ? previous.count + 1 : 1;
+      if (count > 3) return;
+
+      bareCalls.delete(memoryScope);
+      bareCalls.set(memoryScope, { startedAt, count });
+      if (bareCalls.size > 500) bareCalls.delete(bareCalls.keys().next().value);
+
+      const replies = ['Yeah, what’s up?', 'I’m here. What do you need?', 'You rang three times. What’s the question? 😏'];
+      return sendText(jid, replies[count - 1]);
     }
     if (!isAddressed) return;
+    bareCalls.delete(memoryScope);
 
     senderIdentity.name = msg.pushName || '';
     memory.rememberIdentity(memoryUserId, senderIdentity);
@@ -2748,7 +2765,7 @@ User language preference: ${userLang}. Reply in that language when reasonable.`)
           .test(String(effectiveClean || '') + ' ' + String(quotedText || ''));
         const isDetailTurn = quotedInvestigateCall || !!mediaContent || !!attachmentInfo
           || commandPlugins.isExplicitCommand(cleanText) || !!systemEditBoost || askedForDetail;
-        const chatBrevityBoost = isDetailTurn ? '' : '\n\nNORMAL CHAT BREVITY (this turn): Reply in 1-3 short sentences. No headings, no bullet lists, no paragraphs. Give the best-guess answer first; do not ask a menu of clarifying questions for short/ambiguous messages. Never end with generic filler like "let me know so I can help". Be warm or flirty if the vibe calls for it, but stay tight. Long answers are only for explicit detail requests, investigations, or real tasks.';
+        const chatBrevityBoost = isDetailTurn ? '' : '\n\nNORMAL CHAT BREVITY (this turn): Reply in 1-3 short sentences. No headings, no bullet lists, no paragraphs. Give the best-guess answer first; do not ask a menu of clarifying questions for short/ambiguous messages. Never end with generic filler like "let me know so I can help". Match the current tone using the persona rules, and keep the reply brief. Long answers are only for explicit detail requests, investigations, or real tasks.';
         systemWithLang = (typeof systemWithLang === 'string' ? systemWithLang : system) + (systemEditBoost || '') + trainBlock + chatBrevityBoost;
         const result = await aiClient.runAgent({ system: systemWithLang, history, userText, toolCtx });
         return recordAgentReply(result);
